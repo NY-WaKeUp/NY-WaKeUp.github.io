@@ -1,4 +1,902 @@
-<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>污水塘</title><description>Swimming In The Flood</description><link>https://ny-wakeup.github.io/</link><language>en</language><item><title>智元实习总结</title><link>https://ny-wakeup.github.io/myblog/posts/%E6%99%BA%E5%85%83%E5%AE%9E%E4%B9%A0%E6%80%BB%E7%BB%93/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/%E6%99%BA%E5%85%83%E5%AE%9E%E4%B9%A0%E6%80%BB%E7%BB%93/</guid><pubDate>Fri, 13 Nov 2026 00:00:00 GMT</pubDate><content:encoded>&lt;h1&gt;第一性原理想问题&lt;/h1&gt;
+<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>污水塘</title><description>Swimming In The Flood</description><link>https://ny-wakeup.github.io/</link><language>en</language><item><title>搞懂仿真器</title><link>https://ny-wakeup.github.io/myblog/posts/%E6%90%9E%E6%87%82%E4%BB%BF%E7%9C%9F%E5%99%A8/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/%E6%90%9E%E6%87%82%E4%BB%BF%E7%9C%9F%E5%99%A8/</guid><pubDate>Tue, 22 Dec 2026 00:00:00 GMT</pubDate><content:encoded>&lt;h1&gt;Mujoco 的一个 step 在做啥&lt;/h1&gt;
+&lt;pre&gt;&lt;code&gt;flowchart TD
+    Entry[&quot;step(m, d) [forward.py:L1365]&amp;lt;br/&amp;gt;一帧仿真总入口&quot;] --&amp;gt; FwdPos
+
+    subgraph Top[&quot;【上半场】forward(m, d) [forward.py:L1328]：算瞬时受力与加速度&quot;]
+        direction TB
+        FwdPos[&quot;1. fwd_position() [forward.py:L636]&quot;] --&amp;gt; Coll[&quot;collision()：查谁撞了谁，穿模深度 r&quot;]
+        Coll --&amp;gt; MakeC[&quot;make_constraint() [constraint.py]&amp;lt;br/&amp;gt;★ solref / solimp 在这里发挥作用 → 把每个碰撞/限位翻译成想按照多大的加速度弹回来 → aref&quot;]
+        MakeC --&amp;gt; FwdVel[&quot;2. fwd_velocity()：算重力、科氏力、弹簧、被动阻尼&quot;]
+        FwdVel --&amp;gt; FwdAct[&quot;3. fwd_actuation()：算电机推力&quot;]
+        FwdAct --&amp;gt; FwdAcc[&quot;4. fwd_acceleration()：合并上面得光滑力 f_smooth&quot;]
+        FwdAcc --&amp;gt; Solve[&quot;5. solver.solve() [solver.py]&amp;lt;br/&amp;gt;拿着第一步solref算出来的aref，用Newton/CG/PGS解出真正的碰撞接触力 f_constraint，最终算出总的加速度 qacc&quot;]
+        MakeC -. &quot;传入 aref&quot; .-&amp;gt; Solve
+    end
+
+    Solve --&amp;gt; Int{&quot;【下半场】积分器四选一 [forward.py:L1368-L1375]&amp;lt;br/&amp;gt;拿着上半场算好的总力/加速度把(q_t, v_t) 推进 h 秒 → (q_{t+h}, v_{t+h})&quot;}
+
+    Int --&amp;gt; Euler[&quot;EULER&amp;lt;br/&amp;gt;仅隐式化被动阻尼，推一步&quot;]
+    Int --&amp;gt; ImpFast[&quot;IMPLICITFAST&amp;lt;br/&amp;gt;调 derivative.py 隐式化阻尼 + 电机 kv，推一步&quot;]
+    Int --&amp;gt; Imp[&quot;IMPLICIT&amp;lt;br/&amp;gt;再加科氏力导数（LU 分解），推一步&quot;]
+    Int --&amp;gt; RK4[&quot;RK4&amp;lt;br/&amp;gt;试探步内 4 个点（把整个上半场跑四遍！），加权推一步&quot;]
+
+    RK4 -. &quot;连跑上半场 4 遍&quot; .-&amp;gt; FwdPos
+&lt;/code&gt;&lt;/pre&gt;
+&lt;h1&gt;Mjcf/xml 的定义&lt;/h1&gt;
+&lt;p&gt;&lt;strong&gt;MJCF / XML&lt;/strong&gt;：MuJoCo 的模型配置文件。除了定义机器人长什么样、每个指节多重，还会在 &lt;code&gt;&amp;lt;option integrator=&quot;...&quot; timestep=&quot;...&quot;/&amp;gt;&lt;/code&gt; 里写明&lt;strong&gt;物理仿真用什么算法往前算&lt;/strong&gt;。
+那么具体是怎么算的呢，物理引擎是按照一小步一小步（比如 0.002 s）推进时间的，那么已知当前的 &lt;strong&gt;位置&lt;/strong&gt;，&lt;strong&gt;速度&lt;/strong&gt;和&lt;strong&gt;受力&lt;/strong&gt;，怎么算出下一帧的位置和速度？这套算下一帧的数值方法就是&lt;strong&gt;积分器&lt;/strong&gt;，对应的方法当然就是各种&lt;strong&gt;数值积分&lt;/strong&gt;了&lt;/p&gt;
+&lt;h1&gt;各种数值积分&lt;/h1&gt;
+&lt;p&gt;定积分的几何意义：速度曲线在时间段 h 下面围成的面积。
+问题在于：计算机只知道起点 t 这一瞬间的速度，根本不知道未来 h 秒中间那条速度曲线会怎么弯曲，所以&lt;strong&gt;没法直接算精确积分&lt;/strong&gt;。于是计算机就用长方形面积（底 × 高）去近似那块曲边面积——这就是所谓的&lt;strong&gt;数值积分&lt;/strong&gt;：
+Mj warp 的四种：
+&lt;img src=&quot;https://cdn.jsdelivr.net/gh/NY-WaKeUp/pics@master/uPic/Cwcmpz.png&quot; alt=&quot;Cwcmpz&quot; /&gt;&lt;/p&gt;
+&lt;h2&gt;EULER ，不是纯显式，而是半隐式欧拉&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;纯显式欧拉（左端点长方形）&lt;/strong&gt;：拿起点速度 $v_{t}$ 当高，步长 $h$ 当底，无阻尼振荡必然爆炸。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;半隐式欧拉（右端点长方形）&lt;/strong&gt;：先把速度更新到终点 $v_{t+h}$，再拿新速度 $v_{t+h}$ 当高、步长 $h$ 做底，长期稳定不炸。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;为什么一个必炸、一个长期稳？不需要硬凑守恒椭圆方程——&lt;strong&gt;直接把一步写成 $2\times 2$ 矩阵乘法，看特征值模长 $|\lambda|$&lt;/strong&gt;，是最简洁优雅、直击本质的结构化抽象：把具体递推提升为线性算子，直接从谱与行列式读出全部长期性质。&lt;/p&gt;
+&lt;p&gt;以最简单的单位弹簧振子（质量 $m=1$，刚度 $k=1$，所以加速度 $a = -q$）为例：&lt;/p&gt;
+&lt;p&gt;$$
+\dot{q} = v, \qquad \dot{v} = -q
+$$&lt;/p&gt;
+&lt;p&gt;把状态打包为向量 $x_n = \begin{pmatrix} q_n \ v_n \end{pmatrix}$，任意线性积分器走一步都可以写成：&lt;/p&gt;
+&lt;p&gt;$$
+x_{n+1} = A,x_n \implies x_n = A^n,x_0
+$$&lt;/p&gt;
+&lt;p&gt;在线性代数视角下，两条结构不变量直接一锤定音（特征方程为 $\lambda^2 - \operatorname{tr}(A),\lambda + \det(A) = 0$）：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;长期振幅看 $|\lambda|$&lt;/strong&gt;：$|\lambda| &amp;gt; 1$ 必指数爆炸；$|\lambda| &amp;lt; 1$ 会凭空耗散衰减；&lt;strong&gt;无重根且 $|\lambda| = 1$&lt;/strong&gt; 时，状态做严格有界的周期旋转，永不爆炸也不塌缩。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;相平面面积看 $\det(A)$&lt;/strong&gt;：每走一步，相空间小方块的面积乘以 $|\det(A)|$。1-DoF 下 &lt;strong&gt;$\det(A) = 1 \iff$ 保辛（Symplectic）&lt;/strong&gt;。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;把三种欧拉直接代进去算：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;strong&gt;纯显式欧拉&lt;/strong&gt;（$q_{n+1} = q_n + h,v_n,\ v_{n+1} = v_n - h,q_n$）：&lt;/p&gt;
+&lt;p&gt;$$
+A = \begin{pmatrix} 1 &amp;amp; h \ -h &amp;amp; 1 \end{pmatrix}, \qquad \det(A) = 1 + h^2
+$$&lt;/p&gt;
+&lt;p&gt;特征方程 $\lambda^2 - 2\lambda + (1 + h^2) = 0$，两根 $\lambda = 1 \pm i h$，模长：&lt;/p&gt;
+&lt;p&gt;$$
+|\lambda| = \sqrt{1 + h^2} &amp;gt; 1
+$$&lt;/p&gt;
+&lt;p&gt;只要 $h &amp;gt; 0$，每步特征值严格放大、面积乘 $(1 + h^2)$（能量 $E_{n+1} = (1 + h^2),E_n$），&lt;strong&gt;无论步长多小都会单向螺旋爆炸&lt;/strong&gt;。&lt;/p&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;strong&gt;半隐式（保辛）欧拉&lt;/strong&gt;（先 $v_{n+1} = v_n - h,q_n$，再 $q_{n+1} = q_n + h,v_{n+1}$）：
+可拆成两次错切（shear，像推一叠扑克牌）矩阵相乘：&lt;/p&gt;
+&lt;p&gt;$$
+A = \begin{pmatrix} 1 &amp;amp; h \ 0 &amp;amp; 1 \end{pmatrix} \begin{pmatrix} 1 &amp;amp; 0 \ -h &amp;amp; 1 \end{pmatrix} = \begin{pmatrix} 1 - h^2 &amp;amp; h \ -h &amp;amp; 1 \end{pmatrix}, \qquad \det(A) = 1 \cdot 1 = 1
+$$&lt;/p&gt;
+&lt;p&gt;特征方程 $\lambda^2 - (2 - h^2)\lambda + 1 = 0$，判别式 $\Delta = (2 - h^2)^2 - 4 = h^2(h^2 - 4)$：&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;
+&lt;p&gt;当 $0 &amp;lt; h &amp;lt; 2$ 时，$\Delta &amp;lt; 0$，为一对共轭复根。由韦达定理，两根之积 $|\lambda|^2 = \lambda_1 \lambda_2 = \det(A) = 1$，因此：&lt;/p&gt;
+&lt;p&gt;$$
+|\lambda| = \mathbf{1}
+$$&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;不需要硬凑椭圆也能 3 行直接证完&lt;/strong&gt;：振幅被死死锁住、面积严格保 &lt;code&gt;1.000×&lt;/code&gt;，能量只在真值附近有界周期摆动。&lt;/p&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;当 $h \ge 2$ 时，出现实根且其中一根 $|\lambda| &amp;gt; 1$（$h = 2$ 时为重根 $-1$，线性增长），步长过大同样发散。&lt;/p&gt;
+&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;li&gt;
+&lt;p&gt;&lt;strong&gt;向后隐式欧拉&lt;/strong&gt;（解 $q_{n+1} - h,v_{n+1} = q_n,\ h,q_{n+1} + v_{n+1} = v_n$）：&lt;/p&gt;
+&lt;p&gt;$$
+A = \frac{1}{1 + h^2}\begin{pmatrix} 1 &amp;amp; h \ -h &amp;amp; 1 \end{pmatrix}, \qquad \det(A) = \frac{1}{1 + h^2}
+$$&lt;/p&gt;
+&lt;p&gt;特征值模长：&lt;/p&gt;
+&lt;p&gt;$$
+|\lambda| = \frac{1}{\sqrt{1 + h^2}} &amp;lt; 1
+$$&lt;/p&gt;
+&lt;p&gt;无论步长多大都无条件稳定，但每步都会&lt;strong&gt;人工耗散能量&lt;/strong&gt;，把无阻尼弹簧慢慢刹停。&lt;/p&gt;
+&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;| 算法 | 一步传递矩阵 $A$ | 面积倍数 $\det(A)$ | 特征值模长 $|\lambda|$ | 长期行为（无阻尼振荡） |
+| :--- | :--- | :---: | :---: | :--- |
+| &lt;strong&gt;纯显式欧拉&lt;/strong&gt; | $\begin{pmatrix}1 &amp;amp; h \ -h &amp;amp; 1\end{pmatrix}$ | $1 + h^2 &amp;gt; 1$ | $\sqrt{1 + h^2} &amp;gt; 1$ | 每步放大，必爆炸 |
+| &lt;strong&gt;半隐式（保辛）欧拉&lt;/strong&gt; | $\begin{pmatrix}1 - h^2 &amp;amp; h \ -h &amp;amp; 1\end{pmatrix}$ | $\mathbf{1}$ | $\mathbf{1}$（$0 &amp;lt; h &amp;lt; 2$） | 严格保面积，有界周期摆动 |
+| &lt;strong&gt;向后隐式欧拉&lt;/strong&gt; | $\dfrac{1}{1+h^2}\begin{pmatrix}1 &amp;amp; h \ -h &amp;amp; 1\end{pmatrix}$ | $\dfrac{1}{1+h^2} &amp;lt; 1$ | $\dfrac{1}{\sqrt{1+h^2}} &amp;lt; 1$ | 无条件稳定，但人工阻尼衰减 |&lt;/p&gt;
+&lt;p&gt;![[euler_phase_energy.html]]&lt;/p&gt;
+&lt;h3&gt;什么是“保辛（Symplectic）”积分？&lt;/h3&gt;
+&lt;p&gt;“辛”是英文 &lt;em&gt;symplectic&lt;/em&gt;（希腊语“交织”）的音译，指位置 $q$ 与动量/速度 $p$ 配对组成的相空间面积结构。1 个自由度下，“保辛”就是&lt;strong&gt;相平面上任意一小块初始区域的面积在演化过程中严格不变&lt;/strong&gt;。&lt;/p&gt;
+&lt;p&gt;对应上面的矩阵分解：半隐式欧拉把一步拆成“竖直推斜（错切）+ 水平推斜（错切）”，像推一叠扑克牌，底和高都不变，$\det(A) = 1 \cdot 1 = \mathbf{1}$；而纯显式欧拉 $\det(A) = 1 + h^2 &amp;gt; 1$（不断吹气球），向后隐式欧拉 $\det(A) = \frac{1}{1+h^2} &amp;lt; 1$（不断泄气）。&lt;/p&gt;
+&lt;p&gt;![[symplectic_area_viz.html]]&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;MuJoCo 里 &lt;code&gt;EULER&lt;/code&gt; 的隐藏细节&lt;/strong&gt;：&lt;code&gt;_euler_damp_qfrc&lt;/code&gt; 会把&lt;strong&gt;被动关节阻尼 &lt;code&gt;dof_damping&lt;/code&gt;&lt;/strong&gt; 隐式加到 $M$ 对角线上（所以被动阻尼再大也不炸），但&lt;strong&gt;不包含执行器 PD 的 &lt;code&gt;kv&lt;/code&gt;&lt;/strong&gt;（所以高 &lt;code&gt;kv&lt;/code&gt; 且未力限幅时仍会爆炸）。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;h2&gt;RK 4, 四阶龙格库塔：显示高阶的积分器。&lt;/h2&gt;
+&lt;p&gt;每走一步就要在一小步多试算 4 次斜率再加权平均。
+优点是：自由运动时的精度高，能量守恒好
+缺点是：算得慢（单步约 4 倍的计算量），而且遇到很大的关节阻尼或高刚度伺服时容易数值发散（炸掉）
+每步调 &lt;strong&gt;4 次&lt;/strong&gt; &lt;code&gt;forward(m, d)&lt;/code&gt; 加权平均。光滑无阻尼时精度极高；但遇到刚性阻尼/高 &lt;code&gt;kv&lt;/code&gt; 轻量指节，只要 $hc/I_{eff}&amp;gt;2.785$ 就会爆炸
+&lt;img src=&quot;https://cdn.jsdelivr.net/gh/NY-WaKeUp/pics@master/uPic/BXMAjC.png&quot; alt=&quot;BXMAjC&quot; /&gt;&lt;/p&gt;
+&lt;p&gt;其中无量纲刚性比 $\mu = \dfrac{h,c}{I_{\text{eff}}}$ 衡量“这一步刹车相对于指节有多猛”：$h$ 为步长（&lt;code&gt;timestep&lt;/code&gt;），$c$ 为阻尼系数（&lt;code&gt;damping&lt;/code&gt; 或 PD &lt;code&gt;kv&lt;/code&gt;），$I_{\text{eff}}$ 为指节等效转动惯量（含 &lt;code&gt;armature&lt;/code&gt;）。对纯阻尼系统，RK4 每步速度放大倍数 $R(\mu)$ 为：&lt;/p&gt;
+&lt;p&gt;$$
+R_{\text{RK4}}(\mu) = 1 - \mu + \frac{\mu^2}{2} - \frac{\mu^3}{6} + \frac{\mu^4}{24}
+$$&lt;/p&gt;
+&lt;p&gt;当 $\mu \approx \mathbf{2.785}$ 时，曲线从上沿 $R = +1$ 穿出稳定带 $|R| \le 1$，之后速度每步同向放大，直接指数爆炸；而隐式积分的 $R(\mu) = \frac{1}{1+\mu} \in (0, 1)$ 永远不会出界。&lt;/p&gt;
+&lt;p&gt;![[rk4_2785_cliff.html]]&lt;/p&gt;
+&lt;p&gt;一个长方形太粗，RK 4 在 h 区间里测了起点、两个中点、终点共 4 个高度，按 $\frac{1}{6}, \frac{2}{6}, \frac{2}{6}, \frac{1}{6}$ 拼面积（对普通函数这就是微积分里的辛普森求积公式）
+所以不是没有积分号，而是用近似面积把积分号替换掉了。&lt;/p&gt;
+&lt;h2&gt;IMPLICITFAST&lt;/h2&gt;
+&lt;p&gt;对终点速度 $v_{t+h} = v_t + h a$ 做一阶泰勒展开并移项，MuJoCo 隐式引擎统一解的是：&lt;/p&gt;
+&lt;p&gt;$$
+\left(M - h,\frac{\partial f}{\partial v}\right) a = M,a_{\text{显式}}
+$$&lt;/p&gt;
+&lt;p&gt;&lt;code&gt;IMPLICITFAST&lt;/code&gt;（对称 LDL）通过 &lt;code&gt;deriv_smooth_vel&lt;/code&gt;（&lt;code&gt;derivative.py&lt;/code&gt;）把被动阻尼、肌腱阻尼、执行器 &lt;code&gt;kv&lt;/code&gt; 全部隐式化，但&lt;strong&gt;故意省去非对称科氏力导数&lt;/strong&gt;换速度。&lt;/p&gt;
+&lt;h2&gt;IMPLICIT&lt;/h2&gt;
+&lt;p&gt;比 &lt;code&gt;IMPLICITFAST&lt;/code&gt; 多算一项 &lt;code&gt;deriv_rne_vel&lt;/code&gt;（科氏力/离心力速度导数），改成非对称 LU 分解。&lt;/p&gt;
+&lt;h2&gt;RTX 4090 &lt;code&gt;mujoco_warp&lt;/code&gt; 实测对比&lt;/h2&gt;
+&lt;p&gt;在 &lt;code&gt;nworld = 2048&lt;/code&gt; 的 12-DoF 三指手 + 方块接触模型上（&lt;code&gt;mujoco 3.11.0&lt;/code&gt;, &lt;code&gt;warp 1.14.0&lt;/code&gt;）：&lt;/p&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;积分器&lt;/th&gt;
+&lt;th&gt;隐式包含的 $\partial f / \partial v$&lt;/th&gt;
+&lt;th&gt;CPU vs GPU $\max|\Delta q|$&lt;/th&gt;
+&lt;th&gt;耗时 (ms/step)&lt;/th&gt;
+&lt;th&gt;吞吐 (FPS)&lt;/th&gt;
+&lt;th&gt;相对 &lt;code&gt;IMPLICITFAST&lt;/code&gt;&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;EULER&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;仅被动阻尼 &lt;code&gt;dof_damping&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;4.816e-09&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;8.467&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;241,888&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;1.16×&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;RK4&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;无（纯显式，4 次 &lt;code&gt;forward&lt;/code&gt;）&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;6.315e-09&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;28.310&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;72,341&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;3.87×&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;IMPLICITFAST&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;被动 + 执行器 &lt;code&gt;kv&lt;/code&gt; + 肌腱阻尼&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;5.490e-09&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;7.312&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;280,090&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;1.00×&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;IMPLICIT&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;以上全部 + 科氏力导数&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;9.979e-07&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;7.486&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;273,595&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;1.02×&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;blockquote&gt;
+&lt;p&gt;上层 &lt;code&gt;mjlab&lt;/code&gt;（&lt;code&gt;sim.py&lt;/code&gt;）目前只暴露了 &lt;code&gt;&quot;euler&quot;&lt;/code&gt; 和 &lt;code&gt;&quot;implicitfast&quot;&lt;/code&gt;，会覆盖 XML 中原本写的 &lt;code&gt;integrator&lt;/code&gt;；另外执行器力被 &lt;code&gt;forcerange&lt;/code&gt; 饱和钳位时，&lt;code&gt;mujoco_warp&lt;/code&gt; 会把该执行器的隐式速度导数置 &lt;code&gt;0&lt;/code&gt;。&lt;/p&gt;
+&lt;/blockquote&gt;
+</content:encoded></item><item><title>相机矩阵、双目三角测量与射线-平面相交：从 2D 画面找回 3D 坐标</title><link>https://ny-wakeup.github.io/myblog/posts/camera-triangulation-and-ray-plane/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/camera-triangulation-and-ray-plane/</guid><description>从 Fast-RUA 论文中的一句视觉几何表述出发，拆解相机矩阵、双目三角测量与射线-平面相交的核心原理、适用边界，以及实时机器人系统为何采用“大模型 + 传统几何”混合架构。</description><pubDate>Thu, 17 Dec 2026 00:00:00 GMT</pubDate><content:encoded>&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;一句话结论&lt;/strong&gt;：单张照片只有 2D 像素 $(u, v)$、丢失了深度 $Z$；机器人要算出物体的 3D 坐标，先靠&lt;strong&gt;相机矩阵&lt;/strong&gt;把像素反投影成 3D 射线，再用&lt;strong&gt;双目三角测量&lt;/strong&gt;（两条射线求交）或&lt;strong&gt;射线-平面相交&lt;/strong&gt;（单条射线撞已知桌面）补回深度。像 Fast-RUA 这类实时系统引入经典几何，本质是让大模型负责语义理解与 2D 定位，把需要毫米级精度、微秒级延迟和标定即可迁移的 3D 坐标计算交给数学解析解。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;hr /&gt;
+&lt;h2&gt;1. 起点：Fast-RUA 里的那句话&lt;/h2&gt;
+&lt;p&gt;本篇整理自阅读 &lt;em&gt;Fast-RUA: Post-Training a Real-Time Robot-Use Agent&lt;/em&gt; 时的摘录：&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;&quot;...information from visual observations using camera matrices, two-camera triangulation, and ray-plane intersection&quot;&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;p&gt;直译过来就是：&lt;strong&gt;利用相机矩阵，结合双目三角测量和射线-平面相交，从视觉观测中提取（物体的 3D 空间）信息。&lt;/strong&gt;&lt;/p&gt;
+&lt;h3&gt;核心痛点：深度丢失&lt;/h3&gt;
+&lt;p&gt;真实世界是 3D 的 $(X, Y, Z)$，相机拍下的照片是 2D 像素平面 $(u, v)$。投影过程压缩掉了沿光轴方向的深度 $Z$：仅凭一张照片，系统无法区分“离得很近的小苹果”和“离得很远的大苹果”。下面三个工具，就是把丢失的 $Z$ 找回来的经典几何链路。&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;2D 像素 (u, v)
+  │
+  ▼  相机矩阵（内参 K + 外参 R, t）
+3D 空间射线（方向已知，深度 λ 未知）
+  ├── 双相机同视 ──▶ 双目三角测量（两条射线求交） ──▶ 物体 3D 坐标 (X, Y, Z)
+  └── 单相机 + 已知平面 ──▶ 射线-平面相交（射线撞桌面） ──▶ 物体 3D 坐标 (X, Y, Z)
+&lt;/code&gt;&lt;/pre&gt;
+&lt;hr /&gt;
+&lt;h2&gt;2. 三个经典几何工具拆解&lt;/h2&gt;
+&lt;h3&gt;2.1 相机矩阵（Camera Matrices）：2D 与 3D 的翻译字典&lt;/h3&gt;
+&lt;p&gt;相机矩阵由两组标定参数组成：&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;内参（Intrinsics, $\boldsymbol K$）&lt;/strong&gt;：描述相机自身的光学与成像特性（焦距、主点偏移，以及配套的镜头畸变参数）。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;外参（Extrinsics, $[\boldsymbol R \mid \boldsymbol t]$）&lt;/strong&gt;：描述相机在世界/机械臂基座坐标系中的位姿——摆在什么位置（平移 $\boldsymbol t$）、朝什么方向看（旋转 $\boldsymbol R$）。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;在标准针孔模型下，世界 3D 点 $\boldsymbol X_w = [X_w, Y_w, Z_w, 1]^\top$ 到像素坐标 $[u, v, 1]^\top$ 的投影关系为：&lt;/p&gt;
+&lt;p&gt;$$
+s \begin{bmatrix} u \ v \ 1 \end{bmatrix} = \boldsymbol K [\boldsymbol R \mid \boldsymbol t] \begin{bmatrix} X_w \ Y_w \ Z_w \ 1 \end{bmatrix}
+$$&lt;/p&gt;
+&lt;p&gt;正向用可以把 3D 点投到图像上；&lt;strong&gt;反向用时，已知单个像素 $(u, v)$ 与相机矩阵，就能唯一确定一条从相机光心出发、穿过该像素的 3D 射线&lt;/strong&gt;（但还不知道物体停在这条射线的哪一米处）。&lt;/p&gt;
+&lt;h3&gt;2.2 双目三角测量（Two-Camera Triangulation）：两只眼睛看视差&lt;/h3&gt;
+&lt;p&gt;单只眼睛分不清远近，但用两个不同位姿的相机同时拍同一个物体时，同一目标在两张图中的成像位置会出现&lt;strong&gt;视差&lt;/strong&gt;（越近偏移越明显）。&lt;/p&gt;
+&lt;p&gt;结合两个相机各自的相机矩阵，从两台相机分别向物体的 2D 像素点反投影出一条 3D 射线：两条射线在 3D 空间中的交点（实际因噪声通常求两射线的最近中点 / 最小二乘解），就是物体的 3D 坐标。&lt;/p&gt;
+&lt;h3&gt;2.3 射线-平面相交（Ray-Plane Intersection）：单目加几何先验的“捷径”&lt;/h3&gt;
+&lt;p&gt;当只有一个相机，或双目中有一侧被机械臂/物体遮挡、无法形成双射线交点时，可以引入一个结构化先验：&lt;strong&gt;物体位于某个已知平面上&lt;/strong&gt;（例如高度和法向已知的桌面 $\boldsymbol n^\top \boldsymbol X + d = 0$）。&lt;/p&gt;
+&lt;p&gt;设单目反投影射线为 $\boldsymbol X(\lambda) = \boldsymbol C + \lambda \boldsymbol d$（$\boldsymbol C$ 为相机光心，$\boldsymbol d$ 为射线方向），当射线与平面不平行（$\boldsymbol n^\top \boldsymbol d \neq 0$）时，直接求撞击参数：&lt;/p&gt;
+&lt;p&gt;$$
+\lambda = -\frac{\boldsymbol n^\top \boldsymbol C + d}{\boldsymbol n^\top \boldsymbol d}
+$$&lt;/p&gt;
+&lt;p&gt;代回 $\boldsymbol X(\lambda)$ 即得物体的 3D 坐标。&lt;/p&gt;
+&lt;hr /&gt;
+&lt;h2&gt;3. 三种方法的适用条件与风险对比&lt;/h2&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;方法&lt;/th&gt;
+&lt;th&gt;依赖条件&lt;/th&gt;
+&lt;th&gt;优势&lt;/th&gt;
+&lt;th&gt;劣势 / 风险&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;相机矩阵&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;提前标定内参与外参&lt;/td&gt;
+&lt;td&gt;所有 3D 几何计算的地基&lt;/td&gt;
+&lt;td&gt;相机被撞歪或振动导致外参漂移时，下游所有 3D 坐标系统性全错&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;双目三角测量&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;至少 2 个相机同时看到同一目标&lt;/td&gt;
+&lt;td&gt;精度较高；不要求物体贴在平面上，可测悬空物体&lt;/td&gt;
+&lt;td&gt;怕遮挡（任一视角被挡即失效）；目标距离过远、基线相对过短时，深度误差急剧放大&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;射线-平面相交&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;只需 1 个相机 + 已知目标所在平面方程&lt;/td&gt;
+&lt;td&gt;计算极快（一次向量点积与除法）；不怕单侧遮挡&lt;/td&gt;
+&lt;td&gt;假设脆弱：一旦物体不在假定平面上（如被拿在半空、叠在盒子上），算出的坐标会严重偏离&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;hr /&gt;
+&lt;h2&gt;4. 为什么实时机器人系统还要用传统几何？&lt;/h2&gt;
+&lt;p&gt;端到端视觉-语言-动作（VLA）模型试图用一个神经网络同时完成“语义理解”和“精确动作/空间控制”，但在真实物理落地中会撞上三个硬约束：&lt;strong&gt;空间精度、推理实时性、硬件迁移成本&lt;/strong&gt;。引入传统几何的核心思路是&lt;strong&gt;能力解耦&lt;/strong&gt;——大模型做语义与 2D 定位，几何公式算 3D 坐标。&lt;/p&gt;
+&lt;h3&gt;4.1 三大直接原因&lt;/h3&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;毫米级解析解 vs 概率拟合&lt;/strong&gt;：神经网络直接回归 3D 坐标本质上是概率拟合，容易在抓取场景出现厘米级漂移；在标定准确的前提下，三角测量与射线求交给出的是确定性数学解，稳定且可复现。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;微秒级算力与实时性（Real-Time）&lt;/strong&gt;：VLM/VLA 参数量大、帧率受限；矩阵乘法和射线求交在 CPU 上只需微秒到毫秒级，高层模型只需给出关键 2D 像素点，3D 转换可高速运行。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;标定即迁移（低数据依赖）&lt;/strong&gt;：相机位置微调或桌面高度变化时，端到端策略往往需要重新采数微调；几何链路只需重新标定外参或更新平面方程，无需重训大模型。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;h3&gt;4.2 “大模型 + 传统几何”混合架构的优劣评估&lt;/h3&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;维度&lt;/th&gt;
+&lt;th&gt;优势&lt;/th&gt;
+&lt;th&gt;劣势与踩坑点&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;精度与可解释性&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;3D 坐标由公式算出，报错可逐段排查（分清是 2D 检测偏了还是外参漂了）&lt;/td&gt;
+&lt;td&gt;&lt;strong&gt;误差级联放大&lt;/strong&gt;：若上游给出的 2D 像素偏差几个像素，三角测量解出的深度可能偏出几厘米&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;部署与迁移&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;更换相机视角或硬件平台只需重标相机矩阵，不必重训策略网络&lt;/td&gt;
+&lt;td&gt;强依赖标定质量；实机振动、碰撞导致外参松动时，整条几何链路直接失效&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;场景适应性&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;桌面操作等结构化场景下，结合射线-平面相交既快又稳&lt;/td&gt;
+&lt;td&gt;遇到非平面物体、严重遮挡、反光/透明物体时几何假设易崩，需要兜底机制&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;hr /&gt;
+&lt;h2&gt;5. 结论边界&lt;/h2&gt;
+&lt;p&gt;&lt;strong&gt;已确立的标准原理与工程共识&lt;/strong&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;相机内/外参矩阵、双目三角测量与射线-平面相交的几何定义及各自失效条件：计算机视觉经典结论。&lt;/li&gt;
+&lt;li&gt;“高层语义/2D 感知 + 底层 3D 几何”混合分工在精度、实时性与标定迁移上的权衡：具身智能工程领域的常见共识。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;本轮对话中的推断（未对照论文全文核验）&lt;/strong&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;本次仅基于 &lt;em&gt;Fast-RUA&lt;/em&gt; 中的单句摘录展开，&lt;strong&gt;尚未通读 Fast-RUA 论文正文、架构图或开源代码&lt;/strong&gt;。&lt;/li&gt;
+&lt;li&gt;关于“Fast-RUA 采用经典几何替代端到端直接回归 3D 坐标以换取实时性与精度”属于结合该句与论文标题 &lt;em&gt;Real-Time Robot-Use Agent&lt;/em&gt; 做出的合理推断，具体哪些模块调用了双目三角测量、哪些情况回退到射线-平面相交，需回看论文方法章节确认。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;留作后续深入的问题&lt;/strong&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;相机内参矩阵 $\boldsymbol K$ 与畸变模型、手眼标定（Eye-in-Hand / Eye-to-Hand）的具体形式与实操流程。&lt;/li&gt;
+&lt;li&gt;双目三角测量的 DLT（线性最小二乘 / SVD）代码实现与误差传播分析。&lt;/li&gt;
+&lt;li&gt;核对 Fast-RUA 原文，确认其 2D 关键点来源以及双目/单目两种几何方法的切换策略。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr /&gt;
+&lt;h2&gt;6. 关键问题速答&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;这三个词合起来解决什么问题？&lt;/strong&gt; 把 2D 图像中丢失的深度 $Z$ 找回来，算出物体的 3D 坐标 $(X, Y, Z)$。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;相机矩阵在里面扮演什么角色？&lt;/strong&gt; 它是前置地基：把像素 $(u, v)$ 翻译成 3D 空间里的一条射线；没有它，后面两个求交方法都没法算。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;为什么同时提到“双目三角测量”和“射线-平面相交”？&lt;/strong&gt; 两者互补——双目都能看到时用三角测量（能测悬空目标、精度高）；单侧被遮挡或只有单目且目标在已知平面上时，用射线-平面相交兜底。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;既然有大模型了，为什么还要传统几何？&lt;/strong&gt; 让大模型做擅长的意图理解与 2D 定位，让几何公式做擅长的低延迟、可解释、重标定即可迁移的 3D 坐标恢复。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr /&gt;
+&lt;h2&gt;7. 自测&lt;/h2&gt;
+&lt;p&gt;&amp;lt;details&amp;gt;
+&amp;lt;summary&amp;gt;1. 只给一个已标定相机的内参、外参和物体在图上的单个像素 (u, v)，能唯一算出物体的 3D 坐标吗？为什么？&amp;lt;/summary&amp;gt;&lt;/p&gt;
+&lt;p&gt;不能。单个像素加相机矩阵只能反投影出一条从相机光心出发的 3D 射线，缺少深度自由度 $\lambda$；必须再补一个几何约束（如第二台相机的观测射线做三角测量，或已知物体所在的平面方程做射线-平面相交）才能锁定唯一交点。&lt;/p&gt;
+&lt;p&gt;&amp;lt;/details&amp;gt;&lt;/p&gt;
+&lt;p&gt;&amp;lt;details&amp;gt;
+&amp;lt;summary&amp;gt;2. 如果机器人把杯子从桌面上举到半空中，此时继续用“桌面射线-平面相交”算位置会发生什么？&amp;lt;/summary&amp;gt;&lt;/p&gt;
+&lt;p&gt;算出来的 3D 坐标会直接错掉（把悬空杯子错误投影到桌面延伸线上更远的位置），因为射线-平面相交强依赖“物体确实贴在假定平面上”这一前提；悬空目标应改用双目三角测量或深度传感。&lt;/p&gt;
+&lt;p&gt;&amp;lt;/details&amp;gt;&lt;/p&gt;
+&lt;p&gt;&amp;lt;details&amp;gt;
+&amp;lt;summary&amp;gt;3. 在“大模型 + 经典几何”混合架构里，为什么 2D 预测框稍微偏几个像素，3D 抓取仍可能翻车？&amp;lt;/summary&amp;gt;&lt;/p&gt;
+&lt;p&gt;因为几何链路会传递并放大上游 2D 误差（尤其在双目基线较短或物体较远时，几个像素的视差误差就能映射为厘米级深度误差）；同时如果外参因碰撞漂移，即便 2D 像素完全准确，最终 3D 坐标也会整体偏移。&lt;/p&gt;
+&lt;p&gt;&amp;lt;/details&amp;gt;&lt;/p&gt;
+&lt;hr /&gt;
+&lt;p&gt;相关笔记：[[sim2real]]&lt;/p&gt;
+</content:encoded></item><item><title>正定与半正定</title><link>https://ny-wakeup.github.io/myblog/posts/%E6%AD%A3%E5%AE%9A%E4%B8%8E%E5%8D%8A%E6%AD%A3%E5%AE%9A/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/%E6%AD%A3%E5%AE%9A%E4%B8%8E%E5%8D%8A%E6%AD%A3%E5%AE%9A/</guid><pubDate>Fri, 04 Dec 2026 00:00:00 GMT</pubDate><content:encoded>&lt;p&gt;https://www.zhihu.com/tardis/zm/art/44860862?source_id=1003&lt;/p&gt;
+&lt;h1&gt;直接按照 y=ax^2 去想就行了&lt;/h1&gt;
+</content:encoded></item><item><title>动态规划</title><link>https://ny-wakeup.github.io/myblog/posts/%E5%8A%A8%E6%80%81%E8%A7%84%E5%88%92/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/%E5%8A%A8%E6%80%81%E8%A7%84%E5%88%92/</guid><pubDate>Wed, 02 Dec 2026 00:00:00 GMT</pubDate><content:encoded>&lt;h1&gt;贪心 动态规划 搜索&lt;/h1&gt;
+&lt;p&gt;最优性问题 - 游戏 - 决策&lt;/p&gt;
+&lt;p&gt;$$
+num[i,j]: \space i \space 行 \space j\space  列上的数字 \newline
+\newline
+dp[i,j]:从 1,1 走到i,j所收集到的最大价值
+$$&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;for i  in range(1,n):
+	for j in range(1,i):
+		dp[i,j]=max(dp[i-1,j-1],dp[i-1,j])+num[i,j] # 从上一步的两个选择来到当前的状态
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;可用动态规划解决的问题，具有三个性质：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;无后效性（mdp 性质）&lt;/li&gt;
+&lt;li&gt;最优子问题 ：上层问题的最优可以划分为几个子问题的最优性，子问题最优可以贡献到上层问题的最优&lt;/li&gt;
+&lt;li&gt;重叠子问题：一般&lt;/li&gt;
+&lt;/ol&gt;
+&lt;h1&gt;01 背包&lt;/h1&gt;
+&lt;blockquote&gt;
+&lt;p&gt;[!note]&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;p&gt;N 个物品，T 容量的背包，每个物品 ui 体积，vi 价值
+目标：sum ui &amp;lt; T，max sum vi&lt;/p&gt;
+&lt;p&gt;依旧从后往前想，最终的状态的来源有下：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;最后一个物品没拿，就是 N-1 物品，容量上限为 T 的背包问题&lt;/li&gt;
+&lt;li&gt;最后一个物品拿了，就是 N 个物品，容量上限为 T-x 的背包问题&lt;/li&gt;
+&lt;/ol&gt;
+&lt;pre&gt;&lt;code&gt;for i range(1,N):
+	for j in range(1,T):
+		dp[i,j]=max(dp[i-1,j-ui]+vi,dp[i-1,j])
+
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;最后输出 dp n,t 即可&lt;/p&gt;
+&lt;h1&gt;完全背包问题&lt;/h1&gt;
+&lt;p&gt;N 个物品、T 容量的背包，ui 体积，vi 价值，但是每个物品不限量
+目标 sum ui &amp;lt;t, max sum vi&lt;/p&gt;
+&lt;p&gt;状态设计：dp i,j 只考虑 1~i 物品，背包容量上限为 j 的时候，最大的收益
+转移方程：dp i,j = max_k(dp[i-1,j-ui&lt;em&gt;k]+vi&lt;/em&gt;k)O(T)&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;for i in range(1,n):
+	for j in range(1,T):
+		dp[i,j]=dp[i-1,j]
+		for k in range(1,inf):
+			dp[i,j]=max(dp[i,j],dp[i-1,j-ui*k]+vi*k)
+&lt;/code&gt;&lt;/pre&gt;
+&lt;h1&gt;计数问题&lt;/h1&gt;
+&lt;p&gt;N 阶台阶 每一步可以上 1 阶或 2 阶，0 上到 N 阶，有多少种方案&lt;/p&gt;
+&lt;p&gt;建模：dpi 是从 0 到 i 阶的方案数
+最后一步上 1 阶 dpi-1
+最后一步上 2 阶 doi-2&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;dpi=dpi-1+dpi-2
+dp0=1 # 想要一步也不走，就只有“一步也不走”这样的方案
+dp1=1
+dp2=2
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;最好还是从头，如果是写成递归的话，复杂度会是求和公式的结果，相当于有很多是重复计算的，这时候可以用记忆化来解决&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;dp=-1*[N]# 记忆化
+def solve(int n ):
+	if dp[n]==-1
+		if n==0:
+			dp[n]=1
+			return 1
+		if n==1: 
+			dp[n]=1
+			return 1
+		dp[n]=solve(n-1)+solve(n-2)
+		return dp[n]
+	else:
+		return dp[n]
+&lt;/code&gt;&lt;/pre&gt;
+&lt;h1&gt;计数问题升级版&lt;/h1&gt;
+&lt;p&gt;给定长度为 N 的数组，int 类型，选一些位置，目标是 sum max，但是 &lt;strong&gt;不能选相邻位置&lt;/strong&gt;
+就是 dpi,0/1 选择选或者不选取得的最大收益&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;dp[i,0]=max(dp[i-1,0],dp[i-1,1])
+dp[i,1]=dp[i-1,0]+num[i]
+&lt;/code&gt;&lt;/pre&gt;
+&lt;h1&gt;带预算版&lt;/h1&gt;
+&lt;pre&gt;&lt;code&gt;dp[i,j,0]=max(dp[i-1,j,0],dp[i-1,j,1])
+dp[i,j,1]=dp[i-1,j-ui,0]+vi
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;实际上，选了当前就是上一个不能选，上两个可以选&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;dp[i,j]=max(dp[i-1,j],dp[i-2,j-ui]+vi)
+&lt;/code&gt;&lt;/pre&gt;
+&lt;h1&gt;真题&lt;/h1&gt;
+&lt;p&gt;图片&lt;/p&gt;
+&lt;p&gt;![[Pasted image 20261202131309.png]]&lt;/p&gt;
+&lt;p&gt;带约束的 01 背包&lt;/p&gt;
+&lt;p&gt;状态定义：设 dp[i,w]表示从前 i 个片段中选取，预算上限为 w 时，能获得的最大信息价值&lt;/p&gt;
+&lt;p&gt;状态转移：对于第 i 个片段（索引从 0 开始，即第 0 到 i 个），有两种选择：
+不选第 i 个片段：最大价值就是前 i-1 个片段在容量 w 下的最大价值，即 dp[i,w]=dp[i-1,w]
+选择第 i 个片段：前提是剩余容量还能满足可以选第 i 个片段，即 w&amp;gt;cost[i]。因为不能选相邻，所以此时必须跳过第 i-1 个，直接从第 i-2 个片段的状态转移过来。即 dp[i,w]=dp[i-2,w-cost[i]]+value[i]，如果是第 0 个片段，则还是从 0 直接转移过来
+取两者的较大值。&lt;/p&gt;
+&lt;p&gt;空间优化：因为当前状态只依赖于前一个状态和前前一个状态，我们可以用三个大小为 B+1 的一维数组（prev 2,prev 1,curr）来滚动更新，将空间复杂度从 O(N* B)降低到 O(B)&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;import sys
+def main():
+	#读取所有输入
+	input_data = sys.stdin.read().split()
+	if not input_data:
+		return
+	n=int(input_data[0])
+	B=int(input_data[1])
+	if n==0:
+		print(0)
+		return
+	# 提取cost和value数组
+	cost=[int(x) for x in input_data[2:2+n]]
+	value=[int(x) for x in input_data[2+n:2+n*2]]
+	
+	# 空间优化的dp
+	# prev2表示不选当前片段的前一个状态即i-2
+	# prev1表示选当前片段的前一个状态即i-1
+	prev2=[0]*(B+1)
+	prev1=[0]*(B+1)
+	curr=[0]*(B+1)
+	
+	for i in range(n):
+		c=cost[i]
+		v=value[i]
+		for w in range(B+1):
+			curr[w]=prev1[w] # 情况1,不选择当前片段
+			if w&amp;gt;=c:# 情况2,选择当前片段
+				if i==0:
+					# 如果是第一个片段，直接记录价值
+					curr[w]=max(curr[w],v)
+				else:
+					# 如果选了当前片段，就不能选前一个，所以从i-2的状态转移过去				
+					curr[w]=max(curr[w],prev2[w-c]+v)
+		#     # 输出最终结果，即在容量 B 下处理完 n 个片段的最大价值
+		prev2=prev1[:]
+		prev1=curr[:]
+	print(perv1[B])
+&lt;/code&gt;&lt;/pre&gt;
+</content:encoded></item><item><title>科里奥利加速度与灵巧手动力学简化</title><link>https://ny-wakeup.github.io/myblog/posts/coriolis-dexterous-hand/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/coriolis-dexterous-hand/</guid><description>从一段灵巧手滚滑操作动力学译文出发：科里奥利加速度的定义与符号约定、它在刚体动力学方程中的位置，以及&quot;低速即可忽略&quot;成立的条件与失效边界。</description><pubDate>Tue, 17 Nov 2026 00:00:00 GMT</pubDate><content:encoded>&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;一句话结论&lt;/strong&gt;：科里奥利加速度是旋转（非惯性）参考系里，因为&quot;参考系本身在转 + 物体相对参考系还有速度&quot;而多出来的一项表观加速度，$\boldsymbol a_c = 2\boldsymbol\omega\times\boldsymbol v_r$；在刚体动力学中它与离心项合并成关节速度的二次项 $\boldsymbol C(\boldsymbol q,\dot{\boldsymbol q})\dot{\boldsymbol q}$。灵巧手做慢速准静态捏取时，该项比重力项小两三个数量级，可以整体丢弃；但&quot;关节转速低&quot;并不自动等于&quot;该项一定小&quot;。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;hr /&gt;
+&lt;h2&gt;1. 起点：那段译文里的两个判断&lt;/h2&gt;
+&lt;p&gt;本轮讨论的原始段落是灵巧手滚滑操作的动力学描述，中文译文如下（英文原句本轮未完整给出，这里只按译文语义展开，不倒推原文）：&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;灵巧手控制相关的难题，很大程度上源于指尖存在滚动与滑动时，操作运动学特性十分复杂。动力学方程主要由这些项主导，尤其是在速度较低的情况下，科里奥利加速度这类项可以忽略不计。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;p&gt;这句话里其实压了两个判断，需要分开看：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;滚滑使运动学变复杂&lt;/strong&gt;：接触状态不是固定的&quot;夹住&quot;，而是滚动 + 滑动的混合，接触点位置、法向、切向力都在随构型变化。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;低速时科里奥利项可忽略&lt;/strong&gt;：这是对动力学方程做的一次&lt;strong&gt;降阶&lt;/strong&gt;，把速度二次项整体丢掉。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;p&gt;第 2 条是本文要拆清的部分。第 1 条属于接触运动学，另开一篇再写。&lt;/p&gt;
+&lt;hr /&gt;
+&lt;h2&gt;2. 定义：为什么会有这一项&lt;/h2&gt;
+&lt;p&gt;设旋转参考系以角速度 $\boldsymbol\omega$ 转动，质点在&lt;strong&gt;该参考系内&lt;/strong&gt;的速度为 $\boldsymbol v_r$（相对速度）。惯性系看同一个质点：&lt;/p&gt;
+&lt;p&gt;$$
+\boldsymbol a_{\text{abs}}
+= \underbrace{\boldsymbol a_r}_{\text{相对加速度}}&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;\underbrace{2\boldsymbol\omega\times\boldsymbol v_r}_{\text{科里奥利}}&lt;/li&gt;
+&lt;li&gt;\underbrace{\boldsymbol\omega\times(\boldsymbol\omega\times\boldsymbol r)}_{\text{离心}}&lt;/li&gt;
+&lt;li&gt;\underbrace{\dot{\boldsymbol\omega}\times\boldsymbol r}_{\text{欧拉}}
+$$&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;后三项都不是&quot;物体自己在加速&quot;，而是&lt;strong&gt;参考系在转&lt;/strong&gt;带出来的表观项。其中科里奥利项的特殊之处：它&lt;strong&gt;只在相对速度非零时出现&lt;/strong&gt;，系数固定为 $2$，方向同时垂直于 $\boldsymbol\omega$ 和 $\boldsymbol v_r$。&lt;/p&gt;
+&lt;h3&gt;2.1 符号约定（这里极易写错）&lt;/h3&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;写法&lt;/th&gt;
+&lt;th&gt;站在哪个参考系&lt;/th&gt;
+&lt;th&gt;含义&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;$\boldsymbol a_{\text{abs}} = \boldsymbol a_r + 2\boldsymbol\omega\times\boldsymbol v_r + \cdots$&lt;/td&gt;
+&lt;td&gt;惯性系&lt;/td&gt;
+&lt;td&gt;科氏项取 &lt;strong&gt;$+$&lt;/strong&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;$m\boldsymbol a_r = \boldsymbol F - 2m\boldsymbol\omega\times\boldsymbol v_r - \cdots$&lt;/td&gt;
+&lt;td&gt;旋转系（写成动力学方程）&lt;/td&gt;
+&lt;td&gt;科氏&lt;strong&gt;力&lt;/strong&gt;取 &lt;strong&gt;$-$&lt;/strong&gt;，即 $\boldsymbol F_c = -2m\boldsymbol\omega\times\boldsymbol v_r$&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;所以&quot;科里奥利加速度等于 $-2\boldsymbol\omega\times\boldsymbol v_r$&quot;和&quot;等于 $+2\boldsymbol\omega\times\boldsymbol v_r$&quot;都对，区别只在这项写在等号哪一边。上一轮回答里给的是&lt;strong&gt;旋转系中的表观加速度&lt;/strong&gt;版本；换成惯性系视角就是正值。看论文时先确认作者站在哪个系，比记符号更重要。&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;[!note] 方向速记&lt;/p&gt;
+&lt;p&gt;取 $\boldsymbol\omega$ 竖直向上、$\boldsymbol v_r$ 沿径向向外，则 $\boldsymbol\omega\times\boldsymbol v_r$ 指向切向（顺着旋转方向），科氏力 $\boldsymbol F_c$ 反向，即&lt;strong&gt;滞后于旋转&lt;/strong&gt;。这就是北半球运动物体向右偏、河流右岸冲刷更重的来源。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;hr /&gt;
+&lt;h2&gt;3. 它在刚体动力学方程里的位置&lt;/h2&gt;
+&lt;p&gt;机械臂 / 灵巧手的标准形式：&lt;/p&gt;
+&lt;p&gt;$$
+\boldsymbol M(\boldsymbol q)\ddot{\boldsymbol q}&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;\boldsymbol C(\boldsymbol q,\dot{\boldsymbol q})\dot{\boldsymbol q}&lt;/li&gt;
+&lt;li&gt;\boldsymbol g(\boldsymbol q)
+= \boldsymbol\tau
+$$&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;其中 $\boldsymbol C$ 由质量矩阵的 Christoffel 符号构造（第一类）：&lt;/p&gt;
+&lt;p&gt;$$
+c_{ijk}=\frac{1}{2}\left(
+\frac{\partial M_{ij}}{\partial q_k}
++\frac{\partial M_{ik}}{\partial q_j}
+-\frac{\partial M_{jk}}{\partial q_i}
+\right),
+\qquad
+C_{ij}=\sum_k c_{ijk},\dot q_k
+$$&lt;/p&gt;
+&lt;p&gt;把它代进 $\boldsymbol C\dot{\boldsymbol q}$ 展开，每一项都长成 $\sum_{j,k} c_{ijk}\dot q_j\dot q_k$——&lt;strong&gt;全是关节速度的乘积&lt;/strong&gt;，也就是二次项。&lt;/p&gt;
+&lt;p&gt;两点关键推论：&lt;/p&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;科氏项和离心项在 $\boldsymbol C\dot{\boldsymbol q}$ 里分不开&lt;/strong&gt;。二者同属速度二次型，怎么拆取决于你怎样因式化 $\boldsymbol C$，物理上不可唯一分离。机器人动力学文献一般不拆，只保留合并的 $\boldsymbol C(\boldsymbol q,\dot{\boldsymbol q})\dot{\boldsymbol q}$。&lt;/li&gt;
+&lt;li&gt;所以原文说&quot;科里奥利加速度这类项可以忽略&quot;，工程上准确的读法是：&lt;strong&gt;速度二次项整体可以丢弃&lt;/strong&gt;，方程退化成
+$$
+\boldsymbol M(\boldsymbol q)\ddot{\boldsymbol q}+\boldsymbol g(\boldsymbol q)=\boldsymbol\tau
+$$
+即只剩惯性和重力，准静态时进一步退化成 $\boldsymbol g(\boldsymbol q)=\boldsymbol\tau$（纯重力补偿 / 静态力矩）。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;hr /&gt;
+&lt;h2&gt;4. 为什么&quot;速度不大&quot;就能丢：一个量纲判据&lt;/h2&gt;
+&lt;p&gt;速度二次项的量级 $\sim M v^2/L$（$v$ 为特征线速度，$L$ 为特征尺寸），重力项 $\sim Mg$。两者之比：&lt;/p&gt;
+&lt;p&gt;$$
+\frac{\text{速度二次项}}{\text{重力项}}
+\approx \frac{v^2}{gL}=\mathrm{Fr}^2
+$$&lt;/p&gt;
+&lt;p&gt;即 &lt;strong&gt;Froude 数的平方&lt;/strong&gt;。代入灵巧手量级做粗略估算：指节尺寸 $L\approx 0.05,\mathrm{m}$，慢速捏取时指尖线速度 $v\approx 0.02,\mathrm{m/s}$：&lt;/p&gt;
+&lt;p&gt;$$
+\mathrm{Fr}^2\approx\frac{4\times10^{-4}}{9.81\times0.05}\approx8\times10^{-4}
+$$&lt;/p&gt;
+&lt;p&gt;即千分之一量级——丢掉它带来的力矩误差小于 0.1%，相对传感噪声和摩擦模型误差完全可以忽略。这就是&quot;velocities are modest → 可忽略&quot;的定量版本。&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;[!tip] 判据的正确用法&lt;/p&gt;
+&lt;p&gt;判据里的 $v$ &lt;strong&gt;不一定是关节角速度&lt;/strong&gt;。真正进方程的是广义速度 $\dot{\boldsymbol q}$ 的组合，而接触点的局部相对速度还要叠加滚动带来的速度场。用错 $v$ 是这类简化最常见的翻车点。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;hr /&gt;
+&lt;h2&gt;5. 失效边界：什么情况下不能丢&lt;/h2&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;场景&lt;/th&gt;
+&lt;th&gt;为什么二次项会顶上来&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;高速开合、甩手、快速对捏&lt;/td&gt;
+&lt;td&gt;$\dot q$ 大，二次项按 $\dot q^2$ 增长，是增长最快的一项&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;指尖滚滑共存&lt;/td&gt;
+&lt;td&gt;滚动时指腹上不同物质点速度差异很大，接触区局部滑移速度由滚动角速度与接触几何共同决定；&lt;strong&gt;关节角速度不大 ≠ 接触点相对速度不大&lt;/strong&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;计算力矩控制 / 前馈补偿&lt;/td&gt;
+&lt;td&gt;丢项 → 预测力矩偏低 → 实际位置超前、接触瞬间过冲甚至振荡&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;冲击接触（敲击、拧、塞入）&lt;/td&gt;
+&lt;td&gt;瞬态速度尖峰，二次项瞬时占比很高&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;主导项不是重力时&lt;/td&gt;
+&lt;td&gt;软指尖、弹性欠驱动手、强接触力场景，$\boldsymbol g$ 不再绝对主导，判据要换成 $v^2/(aL)$（$a$ 为接触加速度尺度）&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;p&gt;反过来，&lt;strong&gt;慢速、准静态、重力主导&lt;/strong&gt;的精细捏取与放置，就是这套简化的舒适区，也是原文那句话的适用范围。&lt;/p&gt;
+&lt;hr /&gt;
+&lt;h2&gt;6. 和离心项的区别（易混点）&lt;/h2&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;&lt;/th&gt;
+&lt;th&gt;离心项&lt;/th&gt;
+&lt;th&gt;科里奥利项&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;触发条件&lt;/td&gt;
+&lt;td&gt;参考系在转即可，&lt;strong&gt;与相对速度无关&lt;/strong&gt;（相对静止也有）&lt;/td&gt;
+&lt;td&gt;必须&lt;strong&gt;参考系在转 + 有相对速度&lt;/strong&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;量级&lt;/td&gt;
+&lt;td&gt;$\propto \omega^2$&lt;/td&gt;
+&lt;td&gt;$\propto \omega, v_r$&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;方向&lt;/td&gt;
+&lt;td&gt;沿径向向外（$\boldsymbol\omega\times(\boldsymbol\omega\times\boldsymbol r)$）&lt;/td&gt;
+&lt;td&gt;垂直于 $\boldsymbol\omega$ 与 $\boldsymbol v_r$ 构成的平面（侧向）&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;典型现象&lt;/td&gt;
+&lt;td&gt;转盘上被往外甩&lt;/td&gt;
+&lt;td&gt;北半球运动物体右偏、傅科摆进动&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;hr /&gt;
+&lt;h2&gt;7. 结论边界&lt;/h2&gt;
+&lt;p&gt;&lt;strong&gt;本轮对话中已核对 / 已推导&lt;/strong&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;科里奥利加速度的定义式、符号约定与离心项的区分：标准经典力学结论。&lt;/li&gt;
+&lt;li&gt;刚体动力学方程 $\boldsymbol M\ddot{\boldsymbol q}+\boldsymbol C\dot{\boldsymbol q}+\boldsymbol g=\boldsymbol\tau$ 中二次项的来源与不可分离性：标准结论。&lt;/li&gt;
+&lt;li&gt;Froude 判据与数值估算：本文自行推导与估算，属数量级示意，不是文献结论。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;假设&lt;/strong&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;英文原句未完整出现，第 1 节的引用只是译文的语义重构，不当作原文引用。&lt;/li&gt;
+&lt;li&gt;&quot;velocities are modest&quot;的具体阈值原文未给，本文用 $v\approx0.02,\mathrm m/\mathrm s$ 自设，仅用于说明量级。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;&lt;strong&gt;未验证，留作后续问题&lt;/strong&gt;&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;MuJoCo / Isaac Sim 内部对 $\boldsymbol C\dot{\boldsymbol q}$ 的具体计算路径（递推 Newton–Euler 或显式 Christoffel），未在本次对话中查证。&lt;/li&gt;
+&lt;li&gt;滚滑共存时&quot;接触点等效速度&quot;与关节速度的定量映射，需要在具体手型上建模才能给出。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr /&gt;
+&lt;h2&gt;8. 关键问题速答&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;科里奥利加速度是啥？&lt;/strong&gt; 旋转参考系里，因参考系转动 + 物体有相对速度而多出的一项表观加速度，$2\boldsymbol\omega\times\boldsymbol v_r$，对应虚拟力 $-2m\boldsymbol\omega\times\boldsymbol v_r$，与真实受力无关。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;为什么低速可以丢？&lt;/strong&gt; 它与离心项一起构成关节速度的二次项，量级满足 $v^2/(gL)=\mathrm{Fr}^2$；慢速捏取时只有 $10^{-3}$ 量级，比重力项小得多。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;丢了会怎样？&lt;/strong&gt; 控制器/模型侧会低估高速段的力矩需求，表现为跟踪超前与接触振荡；慢速段几乎没有影响。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;和滚动接触什么关系？&lt;/strong&gt; 滚动让接触区局部速度与关节速度脱钩，这是原句最容易被误用的地方——判据要用接触点速度而非关节速度。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr /&gt;
+&lt;h2&gt;9. 自测&lt;/h2&gt;
+&lt;blockquote&gt;
+&lt;p&gt;[!question] 1. &quot;手指转得慢&quot;是否一定意味着科氏项可忽略？&lt;/p&gt;
+&lt;p&gt;不一定。科氏项依赖的是&lt;strong&gt;接触点相对速度&lt;/strong&gt;。滚动接触下指腹的速度场由 $\boldsymbol\omega_{\text{finger}}\times\boldsymbol r$ 给出，$r$ 取指腹半径时局部线速度可能远大于关节角速度的表观值；薄壁软指尖、大半径指腹尤其明显。判据要用 $v_{\text{contact}}$。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;blockquote&gt;
+&lt;p&gt;[!question] 2. 纯绕定轴匀速转动、物体相对参考系静止，还剩哪一项？&lt;/p&gt;
+&lt;p&gt;只剩离心项。科氏项要求 $\boldsymbol v_r\neq\boldsymbol 0$，此时为零；欧拉项要求 $\dot{\boldsymbol\omega}\neq\boldsymbol 0$，也为零。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;blockquote&gt;
+&lt;p&gt;[!question] 3. 为什么 $\boldsymbol C(\boldsymbol q,\dot{\boldsymbol q})\dot{\boldsymbol q}$ 里不把科氏、离心分开写？&lt;/p&gt;
+&lt;p&gt;因为二者都是 $\dot q_j\dot q_k$ 的二次型，拆法取决于 $\boldsymbol C$ 的因式化方式，物理上不唯一；分开写只会引入记号噪声，不增加信息。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;hr /&gt;
+&lt;h2&gt;附录：同批次另一条翻译&lt;/h2&gt;
+&lt;blockquote&gt;
+&lt;p&gt;原文：Run subprocess with output to log file + background tail of key lines
+译文：运行子进程，输出重定向至日志文件，并在后台持续追踪关键行&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;p&gt;术语对照：&lt;code&gt;subprocess&lt;/code&gt; 子进程 / &lt;code&gt;output to log file&lt;/code&gt; 输出重定向到日志文件 / &lt;code&gt;tail&lt;/code&gt; 持续尾随（&lt;code&gt;tail -f&lt;/code&gt;，不是静态&quot;取末尾几行&quot;）/ &lt;code&gt;key lines&lt;/code&gt; 关键日志行。&lt;/p&gt;
+&lt;pre&gt;&lt;code&gt;# 拉起子进程，全部输出落盘
+nohup python train.py &amp;gt; logs/train.log 2&amp;gt;&amp;amp;1 &amp;amp;
+
+# 后台只盯关键行（管道场景必须 --line-buffered，否则 grep 会攒缓冲区）
+tail -f logs/train.log | grep -E --line-buffered &quot;loss|epoch|ERROR&quot;
+&lt;/code&gt;&lt;/pre&gt;
+&lt;p&gt;Python 侧等价写法：&lt;code&gt;subprocess.Popen(cmd, stdout=open(&quot;logs/train.log&quot;, &quot;a&quot;), stderr=subprocess.STDOUT)&lt;/code&gt;，父进程退出后子进程仍会写这个文件句柄。&lt;/p&gt;
+&lt;p&gt;相关笔记：[[sim2real]]&lt;/p&gt;
+</content:encoded></item><item><title>LeHome Solution 项目学习笔记（Aserver）</title><link>https://ny-wakeup.github.io/myblog/posts/lehome-solution/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/lehome-solution/</guid><description>LeHome Challenge 2026 冠军方案在 Aserver 上的本地适配结构、学习路线，以及 run_rl_pipeline.py 中 RLIMIT_NOFILE、日志与子进程管理细节解析。</description><pubDate>Mon, 16 Nov 2026 00:00:00 GMT</pubDate><content:encoded>&lt;blockquote&gt;
+&lt;p&gt;&lt;strong&gt;一句话结论&lt;/strong&gt;：&lt;code&gt;/home/ningyu/lehome_solution&lt;/code&gt; 是 LeHome Challenge 2026 冠军方案（基于 Pi0.5 + AWR + Isaac Sim Rollout + DAgger）在 Aserver（2×4090）上的本地适配版；总控脚本 &lt;code&gt;run_rl_pipeline.py&lt;/code&gt; 在启动时拉满 &lt;code&gt;RLIMIT_NOFILE&lt;/code&gt; 软限制，是为了防止 &lt;code&gt;lerobot&lt;/code&gt; 视频解码缓存把子进程的文件句柄数顶爆 1024 默认上限。&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;hr /&gt;
+&lt;h2&gt;1. 背景与问题&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;目标&lt;/strong&gt;：连上 &lt;code&gt;Aserver&lt;/code&gt; 学习 &lt;code&gt;lehome-solution&lt;/code&gt; 项目，梳理全局架构与工程细节，并逐个拆解关键代码。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;现场确认&lt;/strong&gt;：项目实际路径为 &lt;code&gt;/home/ningyu/lehome_solution&lt;/code&gt;（注意是下划线 &lt;code&gt;_&lt;/code&gt;）。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr /&gt;
+&lt;h2&gt;2. 项目全貌与 Aserver 本地适配&lt;/h2&gt;
+&lt;h3&gt;2.1 算法与框架定位&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;任务背景&lt;/strong&gt;：LeHome Challenge 2026（ICRA 2026 双臂叠衣服比赛，使用 LeRobot SO-ARM101）。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;核心路线&lt;/strong&gt;：基于 Physical Intelligence 的 &lt;strong&gt;Pi0.5&lt;/strong&gt;（&lt;code&gt;openpi&lt;/code&gt; 子模块，JAX / Flax NNX），采用 &lt;strong&gt;BC 预热 + 迭代式离线/异步 RL（AWR, Advantage-Weighted Regression）+ 仿真 Rollout（&lt;code&gt;lehome-challenge&lt;/code&gt; 子模块）+ DAgger 纠偏&lt;/strong&gt;。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3&gt;2.2 Aserver 存储与通信改造（来自 &lt;code&gt;ASERVER_DATA_ROOT.md&lt;/code&gt; 与仓库改动）&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;冷热分离存储&lt;/strong&gt;：代码与 &lt;code&gt;.venv&lt;/code&gt; 留在 NVMe（&lt;code&gt;/home/ningyu/lehome_solution&lt;/code&gt;），大容量目录软链到 &lt;code&gt;/mnt/sda1/home/ningyu/lehome&lt;/code&gt;（&lt;code&gt;outputs&lt;/code&gt;、&lt;code&gt;hf-home&lt;/code&gt;、&lt;code&gt;rollouts&lt;/code&gt;）。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;本地总线替代 HF Hub&lt;/strong&gt;：禁用 HF Hub 同步流量，新增 &lt;code&gt;src/lehome_solution/distributed/local_bus.py&lt;/code&gt; 承担本地通信。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;硬件与训练配置&lt;/strong&gt;：新增 &lt;code&gt;2x4090&lt;/code&gt; 适配配置（&lt;code&gt;configs/rl_pipeline_sim_aserver_4090.yaml&lt;/code&gt;、&lt;code&gt;configs/rl_pipeline_sim_aserver_4090_loss_weighted.yaml&lt;/code&gt;、&lt;code&gt;configs/rl_pipeline_sim_aserver_4090_from_lehome_sim.yaml&lt;/code&gt;），当前实际运行的串行闭环脚本为 &lt;code&gt;scripts/aserver_rl_loop_from_lehome_sim.sh&lt;/code&gt;（按 &lt;code&gt;rollout_only -&amp;gt; advantages_only -&amp;gt; train_only&lt;/code&gt; 循环）；早期 AutoDL/冒烟临时脚本已从 &lt;code&gt;scripts/&lt;/code&gt; 清理。并在源码中补充了大量中文注释与全流程文档 &lt;code&gt;docs/2026-11-13-lehome_solution-全流程树.html&lt;/code&gt;。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3&gt;2.3 核心目录地图&lt;/h3&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;目录 / 文件&lt;/th&gt;
+&lt;th&gt;职责&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;README.md&lt;/code&gt;、&lt;code&gt;ASERVER_DATA_ROOT.md&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;原方案说明与 Aserver 存储/禁用 HF 同步策略&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;configs/&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;训练与流水线 YAML 配置（重点关注 &lt;code&gt;rl_pipeline_sim_aserver_4090*.yaml&lt;/code&gt;）&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;scripts/&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;入口脚本：&lt;code&gt;run_rl_pipeline.py&lt;/code&gt;（总控）、&lt;code&gt;train.py&lt;/code&gt;（训练）、&lt;code&gt;run_eval.py&lt;/code&gt; / &lt;code&gt;eval_worker.py&lt;/code&gt;（仿真采样）、&lt;code&gt;recompute_advantages.py&lt;/code&gt;（重算优势）&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;src/lehome_solution/models/&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;模型魔改：&lt;code&gt;pi_modified.py&lt;/code&gt;、&lt;code&gt;pi_modified_config.py&lt;/code&gt;、&lt;code&gt;observation.py&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;src/lehome_solution/training/&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;训练工程：&lt;code&gt;pipeline_config.py&lt;/code&gt;、&lt;code&gt;data_loader.py&lt;/code&gt;、&lt;code&gt;loss_weights.py&lt;/code&gt;、&lt;code&gt;checkpoints.py&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;src/lehome_solution/eval/&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Rollout 策略与落盘：&lt;code&gt;rollout_strategies.py&lt;/code&gt;、&lt;code&gt;dataset_writer.py&lt;/code&gt;、&lt;code&gt;physics_states.py&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;src/lehome_solution/distributed/&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;节点同步：&lt;code&gt;local_bus.py&lt;/code&gt;（本地总线）vs &lt;code&gt;hf_sync.py&lt;/code&gt;（HF Hub 总线）&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;openpi/&lt;/code&gt;、&lt;code&gt;lehome-challenge/&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;两个 git submodule（VLA 基座与 Isaac Sim 仿真环境）&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;hr /&gt;
+&lt;h2&gt;3. 核心知识点：&lt;code&gt;RLIMIT_NOFILE&lt;/code&gt; 为什么要在总控脚本开头拉满？&lt;/h2&gt;
+&lt;p&gt;在阅读 &lt;code&gt;scripts/run_rl_pipeline.py&lt;/code&gt; 开头时，有一段提升 &lt;code&gt;RLIMIT_NOFILE&lt;/code&gt; 的逻辑与注释：&lt;/p&gt;
+&lt;blockquote&gt;
+&lt;p&gt;Raise &lt;code&gt;RLIMIT_NOFILE&lt;/code&gt; soft limit to the hard cap so child processes (&lt;code&gt;train.py&lt;/code&gt;, rollout workers) inherit it. The &lt;code&gt;torchcodec&lt;/code&gt;/&lt;code&gt;fsspec&lt;/code&gt; video decoder cache in &lt;code&gt;lerobot&lt;/code&gt; keeps every opened mp4 file handle alive for the worker&apos;s lifetime, which trivially exceeds the distro default soft limit of 1024.&lt;/p&gt;
+&lt;/blockquote&gt;
+&lt;h3&gt;根因与机制拆解&lt;/h3&gt;
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;Linux 文件描述符限制分两层&lt;/strong&gt;：
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;软限制（soft limit）&lt;/strong&gt;：进程当前实际生效的上限，Ubuntu 等发行版默认只有 &lt;strong&gt;&lt;code&gt;1024&lt;/code&gt;&lt;/strong&gt;（即 &lt;code&gt;ulimit -n&lt;/code&gt; 的常见默认值）。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;硬上限（hard limit）&lt;/strong&gt;：非 root 进程自身能调高的天花板（通常远大于 1024）。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;为什么 &lt;code&gt;lerobot&lt;/code&gt; 训练/采样极易撞上 1024&lt;/strong&gt;：
+&lt;ul&gt;
+&lt;li&gt;数据集中的相机观测以大量 &lt;code&gt;.mp4&lt;/code&gt; 视频文件形式存储（多 episode × 多相机视角）。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;lerobot&lt;/code&gt; 的 &lt;code&gt;torchcodec&lt;/code&gt; / &lt;code&gt;fsspec&lt;/code&gt; 视频解码器为了加速随机帧读取，会把已打开的 &lt;code&gt;.mp4&lt;/code&gt; 文件句柄&lt;strong&gt;一直缓存在内存里直到 worker 退出&lt;/strong&gt;。&lt;/li&gt;
+&lt;li&gt;一旦数据集规模较大，单个训练或采样 worker 很快就会同时持有超过 1024 个活跃句柄，触发 &lt;code&gt;OSError: [Errno 24] Too many open files&lt;/code&gt; 崩溃。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;为什么放在父进程 &lt;code&gt;run_rl_pipeline.py&lt;/code&gt; 开头处理&lt;/strong&gt;：
+&lt;ul&gt;
+&lt;li&gt;Linux 下&lt;strong&gt;子进程会自动继承父进程的 &lt;code&gt;rlimit&lt;/code&gt;&lt;/strong&gt;。&lt;/li&gt;
+&lt;li&gt;总控父进程一启动就把自己的 &lt;code&gt;RLIMIT_NOFILE&lt;/code&gt; 软限制拉到硬上限，之后通过 &lt;code&gt;subprocess&lt;/code&gt; 拉起的所有 &lt;code&gt;train.py&lt;/code&gt;、rollout workers 及 DataLoader 多进程 worker 都会&lt;strong&gt;自动继承这个高上限&lt;/strong&gt;，无需每个子脚本单独设置。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;/ol&gt;
+&lt;hr /&gt;
+&lt;h2&gt;4. 日志体系与 Python &lt;code&gt;logging&lt;/code&gt; 细节&lt;/h2&gt;
+&lt;h3&gt;4.1 集中式日志路径：&lt;code&gt;utils/logging_config.py&lt;/code&gt;&lt;/h3&gt;
+&lt;p&gt;这是一个 25 行的轻量路径管理模块，&lt;strong&gt;不负责配置日志格式&lt;/strong&gt;，专门统一“各组件日志文件存到哪里”：&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;目录规范&lt;/strong&gt;：&lt;code&gt;{base_dir}/logs/{component}/{filename}&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;7 个预定义组件常量&lt;/strong&gt;：&lt;code&gt;TRAINING&lt;/code&gt;、&lt;code&gt;ROLLOUT&lt;/code&gt;、&lt;code&gt;ADVANTAGES&lt;/code&gt;、&lt;code&gt;SERVER&lt;/code&gt;、&lt;code&gt;ORCHESTRATOR&lt;/code&gt;、&lt;code&gt;ISAAC_SIM&lt;/code&gt;、&lt;code&gt;HF_SYNC&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;核心函数 &lt;code&gt;log_path(base_dir, component, filename)&lt;/code&gt;&lt;/strong&gt;：
+&lt;ul&gt;
+&lt;li&gt;自动拼接路径并执行 &lt;code&gt;p.parent.mkdir(parents=True, exist_ok=True)&lt;/code&gt;，然后返回 &lt;code&gt;Path&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;怎么避免重复代码&lt;/strong&gt;：如果没有它，每个脚本打开日志文件前都得自己写一遍路径拼接和建目录（否则直接 &lt;code&gt;open&lt;/code&gt; 会因目录不存在报 &lt;code&gt;FileNotFoundError&lt;/code&gt;）；封装后调用方只需一行 &lt;code&gt;log_path(...)&lt;/code&gt; 即可直接写入。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;语法拆解&lt;/strong&gt;：&lt;code&gt;p.parent&lt;/code&gt; 取所在文件夹路径（不能对文件路径本身 &lt;code&gt;mkdir&lt;/code&gt;）；&lt;code&gt;parents=True&lt;/code&gt; 类似 &lt;code&gt;mkdir -p&lt;/code&gt; 逐级建父目录；&lt;code&gt;exist_ok=True&lt;/code&gt; 表示目录已存在时不报错。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3&gt;4.2 全局日志初始化：&lt;code&gt;basicConfig&lt;/code&gt; 与 &lt;code&gt;getLogger(__name__)&lt;/code&gt;&lt;/h3&gt;
+&lt;pre&gt;&lt;code&gt;logging.basicConfig(
+    level=logging.INFO,
+    format=&quot;%(asctime)s [%(levelname)s] %(message)s&quot;,
+    force=True,
+)
+logger = logging.getLogger(__name__)
+&lt;/code&gt;&lt;/pre&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;&lt;code&gt;level=logging.INFO&lt;/code&gt;&lt;/strong&gt;：Python 默认级别是 &lt;code&gt;WARNING&lt;/code&gt;，不显式设为 &lt;code&gt;INFO&lt;/code&gt; 的话 &lt;code&gt;logger.info(...)&lt;/code&gt; 不会输出。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;&lt;code&gt;format&lt;/code&gt;&lt;/strong&gt;：输出 &lt;code&gt;时间戳 [级别] 消息&lt;/code&gt;。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;&lt;code&gt;force=True&lt;/code&gt;&lt;/strong&gt;：关键坑点防护。&lt;code&gt;basicConfig()&lt;/code&gt; 默认只认第一次调用；如果先 &lt;code&gt;import&lt;/code&gt; 的第三方库（如 &lt;code&gt;jax&lt;/code&gt;、&lt;code&gt;absl&lt;/code&gt;、&lt;code&gt;lerobot&lt;/code&gt;）偷偷初始化过根日志器，不加 &lt;code&gt;force=True&lt;/code&gt; 就会被静默忽略。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;为什么用 &lt;code&gt;__name__&lt;/code&gt; 而不用 &lt;code&gt;__file__&lt;/code&gt;&lt;/strong&gt;：
+&lt;ol&gt;
+&lt;li&gt;&lt;strong&gt;层级树匹配&lt;/strong&gt;：Python &lt;code&gt;logging&lt;/code&gt; 按&lt;strong&gt;点号 &lt;code&gt;.&lt;/code&gt;&lt;/strong&gt; 划分父子关系（如 &lt;code&gt;lehome_solution&lt;/code&gt; → &lt;code&gt;lehome_solution.models&lt;/code&gt; → &lt;code&gt;lehome_solution.models.pi_modified&lt;/code&gt;），可以对整个包批量调级别或静音；而 &lt;code&gt;__file__&lt;/code&gt; 是带 &lt;code&gt;/&lt;/code&gt; 的本地绝对路径，&lt;code&gt;logging&lt;/code&gt; 无法识别包层级。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;可读性与可移植性&lt;/strong&gt;：&lt;code&gt;__name__&lt;/code&gt; 短小且跨机器一致，&lt;code&gt;__file__&lt;/code&gt; 会暴露长串本地目录前缀。&lt;/li&gt;
+&lt;/ol&gt;
+&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr /&gt;
+&lt;h2&gt;5. 子进程管理：&lt;code&gt;utils/subprocess_manager.py&lt;/code&gt;&lt;/h2&gt;
+&lt;p&gt;总控脚本用这个 106 行的模块拉起训练、采样、优势重算等子进程，并接管日志输出，共提供两个函数：&lt;/p&gt;
+&lt;h3&gt;5.1 两种启动模式对比&lt;/h3&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;函数&lt;/th&gt;
+&lt;th&gt;适用场景&lt;/th&gt;
+&lt;th&gt;核心做法&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;run_subprocess&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;train.py&lt;/code&gt; 等海量日志任务（防刷屏）&lt;/td&gt;
+&lt;td&gt;注入 &lt;code&gt;PYTHONUNBUFFERED=1&lt;/code&gt;，&lt;code&gt;stdout&lt;/code&gt;/&lt;code&gt;stderr&lt;/code&gt; 全量写入 &lt;code&gt;log_path&lt;/code&gt;；若传入 &lt;code&gt;tail_patterns&lt;/code&gt;，另起 &lt;code&gt;_tail()&lt;/code&gt; 守护线程每 &lt;code&gt;0.5s&lt;/code&gt; 读文件末尾，只把匹配关键字的行打到主控终端&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;run_subprocess_passthrough&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Isaac Sim（Vulkan 初始化需要继承终端）或需实时看全量输出&lt;/td&gt;
+&lt;td&gt;未传 &lt;code&gt;log_path&lt;/code&gt; 时直接 &lt;code&gt;subprocess.run&lt;/code&gt; 透传；传了 &lt;code&gt;log_path&lt;/code&gt; 时用 &lt;code&gt;stdout=subprocess.PIPE&lt;/code&gt; 接住输出，起 &lt;code&gt;_tee()&lt;/code&gt; 线程逐行同时写入终端和日志文件&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;h3&gt;5.2 关键工程细节与常见缩写&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;常见变量命名&lt;/strong&gt;：&lt;code&gt;cmd&lt;/code&gt;（command 命令列表）、&lt;code&gt;cwd&lt;/code&gt;（current working directory 工作目录）、&lt;code&gt;env&lt;/code&gt;（environment 环境变量字典）、&lt;code&gt;log_fh&lt;/code&gt;（log file handle 日志文件句柄）、&lt;code&gt;tf&lt;/code&gt;（tail file 只读跟踪句柄）、&lt;code&gt;proc&lt;/code&gt;（process 子进程对象）、&lt;code&gt;raw_line&lt;/code&gt;（管道读出的原始 &lt;code&gt;bytes&lt;/code&gt; 行）、&lt;code&gt;stripped&lt;/code&gt;（去掉末尾 &lt;code&gt;\n&lt;/code&gt; 的行）。&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;防死锁与防泄漏&lt;/strong&gt;：
+&lt;ul&gt;
+&lt;li&gt;&lt;code&gt;env = {**os.environ, &quot;PYTHONUNBUFFERED&quot;: &quot;1&quot;}&lt;/code&gt;：解包复制环境变量并关闭子进程输出缓冲，确保日志实时落盘。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;threading.Event&lt;/code&gt; 信号灯：&lt;code&gt;stop_event.wait(0.5)&lt;/code&gt; 既避免死循环空转占满 CPU，又能在主进程通知退出时立刻唤醒收工。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;daemon=True&lt;/code&gt; + &lt;code&gt;try...finally: log_fh.close()&lt;/code&gt;：主进程意外退出时后台线程自动销毁，且文件句柄一定关闭。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;_tee()&lt;/code&gt; 中 &lt;code&gt;raw_line.decode(&quot;utf-8&quot;, errors=&quot;replace&quot;)&lt;/code&gt; 防止个别非 UTF-8 字节把日志线程搞崩，子进程结束后 &lt;code&gt;tee_thread.join(timeout=5)&lt;/code&gt; 留出收尾时间把管道残余行写干净。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3&gt;5.3 &lt;code&gt;subprocess.run(...)&lt;/code&gt; vs &lt;code&gt;subprocess.Popen(...)&lt;/code&gt;&lt;/h3&gt;
+&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;维度&lt;/th&gt;
+&lt;th&gt;&lt;code&gt;subprocess.run(...)&lt;/code&gt;&lt;/th&gt;
+&lt;th&gt;&lt;code&gt;subprocess.Popen(...)&lt;/code&gt;&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;阻塞性&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;&lt;strong&gt;阻塞&lt;/strong&gt;：原地等到子进程彻底结束才返回&lt;/td&gt;
+&lt;td&gt;&lt;strong&gt;非阻塞&lt;/strong&gt;：拉起子进程后立刻返回 &lt;code&gt;proc&lt;/code&gt; 遥控器，需要时再手动 &lt;code&gt;proc.wait()&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;实时控制&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;❌ 无法在运行期间流式读取或分流输出&lt;/td&gt;
+&lt;td&gt;✅ 可一边跑一边起后台线程读文件 / 读 &lt;code&gt;PIPE&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;strong&gt;本模块选型&lt;/strong&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;log_path is None&lt;/code&gt; 时只需等退出码，一行搞定&lt;/td&gt;
+&lt;td&gt;需要实时 &lt;code&gt;_tail()&lt;/code&gt; / &lt;code&gt;_tee()&lt;/code&gt;，必须用 &lt;code&gt;Popen&lt;/code&gt; 否则主线程会被卡死到训练结束&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+&lt;hr /&gt;
+&lt;h2&gt;6. 结论边界与后续学习计划&lt;/h2&gt;
+&lt;h3&gt;已验证事实&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;Aserver 上项目位于 &lt;code&gt;/home/ningyu/lehome_solution&lt;/code&gt;，大体积数据通过软链指向 &lt;code&gt;/mnt/sda1/home/ningyu/lehome&lt;/code&gt; 且停用了 HF Hub 同步。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;scripts/run_rl_pipeline.py&lt;/code&gt; 显式设置了 &lt;code&gt;JAX_PLATFORMS=cpu&lt;/code&gt;（仅作流水线编排），并在开头提升 &lt;code&gt;RLIMIT_NOFILE&lt;/code&gt; 软限制以供子进程继承。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;src/lehome_solution/utils/logging_config.py&lt;/code&gt; 统一管理 7 类组件的日志路径并自动创建父目录。&lt;/li&gt;
+&lt;li&gt;&lt;code&gt;src/lehome_solution/utils/subprocess_manager.py&lt;/code&gt; 通过 &lt;code&gt;run_subprocess&lt;/code&gt; 与 &lt;code&gt;run_subprocess_passthrough&lt;/code&gt; 分别实现“全量落盘 + 关键字 tail”与“终端透传 / PIPE tee 双写”。&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h3&gt;待继续精读与探索&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;[ ] &lt;strong&gt;第 1~2 步&lt;/strong&gt;：精读 &lt;code&gt;configs/rl_pipeline_sim_aserver_4090.yaml&lt;/code&gt; 与 &lt;code&gt;scripts/run_rl_pipeline.py&lt;/code&gt; 的完整迭代闭环（BC Warmup → Rollout → Advantage 重算 → AWR 训练）。&lt;/li&gt;
+&lt;li&gt;[ ] &lt;strong&gt;第 3 步&lt;/strong&gt;：拆解 &lt;code&gt;src/lehome_solution/models/pi_modified.py&lt;/code&gt; 对 Pi0.5 的魔改（衣物条件、Value/Success 头、&lt;code&gt;KVCacheTransform&lt;/code&gt;、&lt;code&gt;_bce_with_logits&lt;/code&gt; 等）。&lt;/li&gt;
+&lt;li&gt;[ ] &lt;strong&gt;第 4 步&lt;/strong&gt;：阅读 &lt;code&gt;data_loader.py&lt;/code&gt;、&lt;code&gt;loss_weights.py&lt;/code&gt; 与 &lt;code&gt;recompute_advantages.py&lt;/code&gt;，理清 BC / Rollout / DAgger 三类数据的混合比例衰减与 GAE/AWR 权重。&lt;/li&gt;
+&lt;li&gt;[ ] &lt;strong&gt;第 5 步&lt;/strong&gt;：阅读 &lt;code&gt;run_eval.py&lt;/code&gt;、&lt;code&gt;eval_worker.py&lt;/code&gt; 与 &lt;code&gt;rollout_strategies.py&lt;/code&gt;，理解仿真并行采样与特权物理状态记录。&lt;/li&gt;
+&lt;/ul&gt;
+</content:encoded></item><item><title>智元实习总结</title><link>https://ny-wakeup.github.io/myblog/posts/%E6%99%BA%E5%85%83%E5%AE%9E%E4%B9%A0%E6%80%BB%E7%BB%93/</link><guid isPermaLink="true">https://ny-wakeup.github.io/myblog/posts/%E6%99%BA%E5%85%83%E5%AE%9E%E4%B9%A0%E6%80%BB%E7%BB%93/</guid><pubDate>Fri, 13 Nov 2026 00:00:00 GMT</pubDate><content:encoded>&lt;h1&gt;第一性原理想问题&lt;/h1&gt;
 &lt;p&gt;三段论是有必要的
 $$
 遇到什么问题，根本问题是什么，根本的矛盾是什么 \newline
