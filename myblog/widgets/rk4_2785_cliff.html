@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RK4 Stability Cliff (mu = 2.785)</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --fg: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --btn-bg: #f1f5f9;
+      --btn-hover: #e2e8f0;
+      --euler: #dc2626;
+      --rk4: #2563eb;
+      --imp: #16a34a;
+      --band: rgba(22, 163, 74, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0f172a;
+        --surface: #111827;
+        --fg: #e2e8f0;
+        --muted: #94a3b8;
+        --border: #334155;
+        --accent: #60a5fa;
+        --btn-bg: #1e293b;
+        --btn-hover: #334155;
+        --euler: #f87171;
+        --rk4: #60a5fa;
+        --imp: #4ade80;
+        --band: rgba(74, 222, 128, 0.11);
+      }
+    }
+    :root[data-theme="dark"] {
+      --bg: #0f172a;
+      --surface: #111827;
+      --fg: #e2e8f0;
+      --muted: #94a3b8;
+      --border: #334155;
+      --accent: #60a5fa;
+      --btn-bg: #1e293b;
+      --btn-hover: #334155;
+      --euler: #f87171;
+      --rk4: #60a5fa;
+      --imp: #4ade80;
+      --band: rgba(74, 222, 128, 0.11);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px 14px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .slider-label { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+    .slider-label input[type="range"] { width: 120px; accent-color: var(--accent); cursor: pointer; }
+    .btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    button {
+      padding: 4px 9px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--btn-bg);
+      color: var(--fg);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: var(--btn-hover); }
+    button.primary { border-color: var(--accent); color: var(--accent); font-weight: 500; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 600px) {
+      .grid { grid-template-columns: minmax(0, 1fr); }
+    }
+    .panel { min-width: 0; }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-bottom: 4px;
+      gap: 6px;
+    }
+    .panel-title { font-weight: 600; color: var(--fg); }
+    .panel-sub { color: var(--muted); }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 240px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 12px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="controls">
+      <label class="slider-label">
+        <span>μ = <span class="mono" style="color: var(--fg);">h·c/I<sub>eff</sub></span></span>
+        <input id="mu-slider" type="range" min="0.10" max="4.00" step="0.01" value="2.90" />
+        <span id="mu-val" class="mono" style="color: var(--fg); width: 34px;">2.90</span>
+      </label>
+      <div class="btns">
+        <button id="btn-safe" type="button">Safe (1.0)</button>
+        <button id="btn-euler" type="button">Euler炸 (2.2)</button>
+        <button id="btn-rk4" class="primary" type="button">RK4炸 (2.9)</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title">每步放大倍数 R(μ)</span>
+          <span class="panel-sub">出灰带 |R|&gt;1 就炸</span>
+        </div>
+        <canvas id="r-canvas" aria-label="Amplification factor R(mu) showing Euler crossing -1 at mu=2.0 and RK4 crossing +1 at mu=2.785"></canvas>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <span class="panel-title">12 步速度变化 vₙ = R(μ)ⁿ</span>
+          <span class="panel-sub">初速度 v₀ = 1.0</span>
+        </div>
+        <canvas id="v-canvas" aria-label="12-step velocity rollout comparing Exact, Explicit Euler, RK4, and Implicit integrators"></canvas>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span id="stat-exact" style="color: var(--muted);">Exact: +0.055</span>
+      <span id="stat-euler">Euler: −1.90 炸</span>
+      <span id="stat-rk4">RK4: +1.19 炸</span>
+      <span id="stat-imp">Implicit: +0.26 稳</span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      /** @type {URLSearchParams} */
+      const params = new URLSearchParams(window.location.search);
+      /** @type {string | null} */
+      const forcedTheme = params.get("theme");
+      if (forcedTheme === "dark" || forcedTheme === "light") {
+        document.documentElement.setAttribute("data-theme", forcedTheme);
+      }
+
+      /** @type {HTMLInputElement} */
+      const muSlider = /** @type {HTMLInputElement} */ (document.getElementById("mu-slider"));
+      /** @type {HTMLElement} */
+      const muValEl = /** @type {HTMLElement} */ (document.getElementById("mu-val"));
+      /** @type {HTMLButtonElement} */
+      const btnSafe = /** @type {HTMLButtonElement} */ (document.getElementById("btn-safe"));
+      /** @type {HTMLButtonElement} */
+      const btnEuler = /** @type {HTMLButtonElement} */ (document.getElementById("btn-euler"));
+      /** @type {HTMLButtonElement} */
+      const btnRk4 = /** @type {HTMLButtonElement} */ (document.getElementById("btn-rk4"));
+      /** @type {HTMLCanvasElement} */
+      const rCanvas = /** @type {HTMLCanvasElement} */ (document.getElementById("r-canvas"));
+      /** @type {HTMLCanvasElement} */
+      const vCanvas = /** @type {HTMLCanvasElement} */ (document.getElementById("v-canvas"));
+      /** @type {HTMLElement} */
+      const statExact = /** @type {HTMLElement} */ (document.getElementById("stat-exact"));
+      /** @type {HTMLElement} */
+      const statEuler = /** @type {HTMLElement} */ (document.getElementById("stat-euler"));
+      /** @type {HTMLElement} */
+      const statRk4 = /** @type {HTMLElement} */ (document.getElementById("stat-rk4"));
+      /** @type {HTMLElement} */
+      const statImp = /** @type {HTMLElement} */ (document.getElementById("stat-imp"));
+
+      /** @type {number} */
+      const MU_MAX = 4.0;
+      /** @type {number} */
+      const N_STEPS = 12;
+      /** @type {number} */
+      let mu = parseFloat(muSlider.value);
+
+      /** @param {number} x @returns {number} */
+      function rExact(x) { return Math.exp(-x); }
+      /** @param {number} x @returns {number} */
+      function rEuler(x) { return 1.0 - x; }
+      /** @param {number} x @returns {number} */
+      function rRk4(x) {
+        /** @type {number} */
+        const x2 = x * x;
+        return 1.0 - x + 0.5 * x2 - (x2 * x) / 6.0 + (x2 * x2) / 24.0;
+      }
+      /** @param {number} x @returns {number} */
+      function rImp(x) { return 1.0 / (1.0 + x); }
+
+      /** @returns {{fg: string, muted: string, border: string, euler: string, rk4: string, imp: string, band: string}} */
+      function getPalette() {
+        /** @type {CSSStyleDeclaration} */
+        const cs = getComputedStyle(document.documentElement);
+        return {
+          fg: cs.getPropertyValue("--fg").trim(),
+          muted: cs.getPropertyValue("--muted").trim(),
+          border: cs.getPropertyValue("--border").trim(),
+          euler: cs.getPropertyValue("--euler").trim(),
+          rk4: cs.getPropertyValue("--rk4").trim(),
+          imp: cs.getPropertyValue("--imp").trim(),
+          band: cs.getPropertyValue("--band").trim(),
+        };
+      }
+
+      /**
+       * @param {HTMLCanvasElement} canvas
+       * @returns {{ctx: CanvasRenderingContext2D, w: number, h: number}}
+       */
+      function setupCanvas(canvas) {
+        /** @type {DOMRect} */
+        const rect = canvas.getBoundingClientRect();
+        /** @type {number} */
+        const dpr = Math.max(window.devicePixelRatio || 1, 1);
+        /** @type {number} */
+        const cssW = Math.max(Math.floor(rect.width), 180);
+        /** @type {number} */
+        const cssH = Math.max(Math.floor(rect.height), 180);
+        if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
+          canvas.width = Math.floor(cssW * dpr);
+          canvas.height = Math.floor(cssH * dpr);
+        }
+        /** @type {CanvasRenderingContext2D} */
+        const ctx = /** @type {CanvasRenderingContext2D} */ (canvas.getContext("2d"));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return { ctx, w: cssW, h: cssH };
+      }
+
+      /** @param {ReturnType<typeof getPalette>} pal */
+      function drawR(pal) {
+        /** @type {{ctx: CanvasRenderingContext2D, w: number, h: number}} */
+        const box = setupCanvas(rCanvas);
+        /** @type {CanvasRenderingContext2D} */
+        const ctx = box.ctx;
+        /** @type {number} */
+        const W = box.w;
+        /** @type {number} */
+        const H = box.h;
+        ctx.clearRect(0, 0, W, H);
+
+        /** @type {number} */
+        const padL = 36;
+        /** @type {number} */
+        const padR = 12;
+        /** @type {number} */
+        const padT = 14;
+        /** @type {number} */
+        const padB = 26;
+        /** @type {number} */
+        const plotW = Math.max(W - padL - padR, 80);
+        /** @type {number} */
+        const plotH = Math.max(H - padT - padB, 80);
+        /** @type {number} */
+        const yMin = -2.6;
+        /** @type {number} */
+        const yMax = 3.2;
+
+        /** @type {(x: number) => number} */
+        const px = function (x) { return padL + (x / MU_MAX) * plotW; };
+        /** @type {(y: number) => number} */
+        const py = function (y) { return padT + (1.0 - (y - yMin) / (yMax - yMin)) * plotH; };
+
+        ctx.fillStyle = pal.band;
+        ctx.fillRect(padL, py(1.0), plotW, py(-1.0) - py(1.0));
+        ctx.strokeStyle = pal.border;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(padL, padT, plotW, plotH);
+
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = pal.muted;
+        ctx.beginPath();
+        ctx.moveTo(padL, py(1.0));
+        ctx.lineTo(padL + plotW, py(1.0));
+        ctx.moveTo(padL, py(-1.0));
+        ctx.lineTo(padL + plotW, py(-1.0));
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = pal.border;
+        ctx.beginPath();
+        ctx.moveTo(padL, py(0.0));
+        ctx.lineTo(padL + plotW, py(0.0));
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1.1;
+        ctx.globalAlpha = 0.6;
+        ctx.strokeStyle = pal.euler;
+        ctx.beginPath();
+        ctx.moveTo(px(2.0), padT);
+        ctx.lineTo(px(2.0), padT + plotH);
+        ctx.stroke();
+        ctx.strokeStyle = pal.rk4;
+        ctx.beginPath();
+        ctx.moveTo(px(2.785), padT);
+        ctx.lineTo(px(2.785), padT + plotH);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillStyle = pal.muted;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText("+1", padL - 5, py(1.0));
+        ctx.fillText("0", padL - 5, py(0.0));
+        ctx.fillText("−1", padL - 5, py(-1.0));
+        ctx.fillText("+3", padL - 5, py(3.0));
+        ctx.fillText("−2", padL - 5, py(-2.0));
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        /** @type {number} */
+        let tx = 0;
+        for (tx = 0; tx <= 4; tx += 1) {
+          ctx.fillText(String(tx), px(tx), padT + plotH + 5);
+        }
+
+        ctx.font = "12px sans-serif";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "top";
+        ctx.fillStyle = pal.euler;
+        ctx.fillText("2.0", px(2.0) - 3, padT + 4);
+        ctx.textAlign = "left";
+        ctx.fillStyle = pal.rk4;
+        ctx.fillText("2.785", px(2.785) + 3, padT + 4);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, plotH);
+        ctx.clip();
+
+        /**
+         * @param {(x: number) => number} fn
+         * @param {string} col
+         * @param {number} lw
+         * @param {Array<number>} dash
+         */
+        function plotCurve(fn, col, lw, dash) {
+          ctx.save();
+          ctx.strokeStyle = col;
+          ctx.lineWidth = lw;
+          ctx.setLineDash(dash);
+          ctx.beginPath();
+          /** @type {number} */
+          const steps = 160;
+          /** @type {number} */
+          let i = 0;
+          for (i = 0; i <= steps; i += 1) {
+            /** @type {number} */
+            const x = (i / steps) * MU_MAX;
+            if (i === 0) ctx.moveTo(px(x), py(fn(x)));
+            else ctx.lineTo(px(x), py(fn(x)));
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        plotCurve(rExact, pal.muted, 1.4, [4, 3]);
+        plotCurve(rEuler, pal.euler, 2.0, []);
+        plotCurve(rRk4, pal.rk4, 2.2, []);
+        plotCurve(rImp, pal.imp, 2.0, []);
+
+        ctx.strokeStyle = pal.fg;
+        ctx.globalAlpha = 0.4;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(px(mu), padT);
+        ctx.lineTo(px(mu), padT + plotH);
+        ctx.stroke();
+        ctx.globalAlpha = 1.0;
+
+        /** @type {Array<{y: number, col: string}>} */
+        const pts = [
+          { y: rExact(mu), col: pal.muted },
+          { y: rEuler(mu), col: pal.euler },
+          { y: rRk4(mu), col: pal.rk4 },
+          { y: rImp(mu), col: pal.imp },
+        ];
+        /** @type {number} */
+        let j = 0;
+        for (j = 0; j < pts.length; j += 1) {
+          ctx.fillStyle = pts[j].col;
+          ctx.beginPath();
+          ctx.arc(px(mu), py(pts[j].y), 3.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      /** @param {ReturnType<typeof getPalette>} pal */
+      function drawV(pal) {
+        /** @type {{ctx: CanvasRenderingContext2D, w: number, h: number}} */
+        const box = setupCanvas(vCanvas);
+        /** @type {CanvasRenderingContext2D} */
+        const ctx = box.ctx;
+        /** @type {number} */
+        const W = box.w;
+        /** @type {number} */
+        const H = box.h;
+        ctx.clearRect(0, 0, W, H);
+
+        /** @type {number} */
+        const padL = 36;
+        /** @type {number} */
+        const padR = 12;
+        /** @type {number} */
+        const padT = 14;
+        /** @type {number} */
+        const padB = 26;
+        /** @type {number} */
+        const plotW = Math.max(W - padL - padR, 80);
+        /** @type {number} */
+        const plotH = Math.max(H - padT - padB, 80);
+        /** @type {number} */
+        const yMin = -3.0;
+        /** @type {number} */
+        const yMax = 3.0;
+
+        /** @type {(n: number) => number} */
+        const px = function (n) { return padL + (n / N_STEPS) * plotW; };
+        /** @type {(y: number) => number} */
+        const py = function (y) { return padT + (1.0 - (y - yMin) / (yMax - yMin)) * plotH; };
+
+        ctx.strokeStyle = pal.border;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(padL, padT, plotW, plotH);
+        ctx.beginPath();
+        ctx.moveTo(padL, py(0.0));
+        ctx.lineTo(padL + plotW, py(0.0));
+        ctx.stroke();
+
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = pal.muted;
+        ctx.globalAlpha = 0.45;
+        ctx.beginPath();
+        ctx.moveTo(padL, py(1.0));
+        ctx.lineTo(padL + plotW, py(1.0));
+        ctx.moveTo(padL, py(-1.0));
+        ctx.lineTo(padL + plotW, py(-1.0));
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillStyle = pal.muted;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText("+3", padL - 5, py(3.0));
+        ctx.fillText("+1", padL - 5, py(1.0));
+        ctx.fillText("0", padL - 5, py(0.0));
+        ctx.fillText("−1", padL - 5, py(-1.0));
+        ctx.fillText("−3", padL - 5, py(-3.0));
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText("0", px(0), padT + plotH + 5);
+        ctx.fillText("6", px(6), padT + plotH + 5);
+        ctx.fillText("n=12", px(12) - 8, padT + plotH + 5);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, plotH);
+        ctx.clip();
+
+        /**
+         * @param {number} r
+         * @param {string} col
+         * @param {number} lw
+         * @param {Array<number>} dash
+         * @returns {boolean}
+         */
+        function plotSeq(r, col, lw, dash) {
+          /** @type {boolean} */
+          let exploded = false;
+          ctx.save();
+          ctx.strokeStyle = col;
+          ctx.fillStyle = col;
+          ctx.lineWidth = lw;
+          ctx.setLineDash(dash);
+          ctx.beginPath();
+          /** @type {number} */
+          let n = 0;
+          for (n = 0; n <= N_STEPS; n += 1) {
+            /** @type {number} */
+            const v = Math.pow(r, n);
+            if (Math.abs(v) > 3.0) exploded = true;
+            /** @type {number} */
+            const vc = Math.max(Math.min(v, 3.6), -3.6);
+            if (n === 0) ctx.moveTo(px(n), py(vc));
+            else ctx.lineTo(px(n), py(vc));
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+          for (n = 0; n <= N_STEPS; n += 1) {
+            /** @type {number} */
+            const vd = Math.pow(r, n);
+            if (Math.abs(vd) <= 3.1) {
+              ctx.beginPath();
+              ctx.arc(px(n), py(vd), 2.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+          ctx.restore();
+          return exploded;
+        }
+
+        plotSeq(rExact(mu), pal.muted, 1.4, [4, 3]);
+        /** @type {boolean} */
+        const eBoom = plotSeq(rEuler(mu), pal.euler, 1.9, []);
+        /** @type {boolean} */
+        const rBoom = plotSeq(rRk4(mu), pal.rk4, 2.2, []);
+        plotSeq(rImp(mu), pal.imp, 2.0, []);
+
+        if (eBoom || rBoom) {
+          ctx.font = "12px sans-serif";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "top";
+          ctx.fillStyle = rBoom ? pal.rk4 : pal.euler;
+          ctx.fillText((eBoom && rBoom) ? "Euler & RK4 冲出边框！" : "Euler 正负翻倍炸飞！", padL + plotW - 6, padT + 5);
+        }
+        ctx.restore();
+      }
+
+      function render() {
+        /** @type {ReturnType<typeof getPalette>} */
+        const pal = getPalette();
+        drawR(pal);
+        drawV(pal);
+        /** @type {number} */
+        const re = rExact(mu);
+        /** @type {number} */
+        const ru = rEuler(mu);
+        /** @type {number} */
+        const rk = rRk4(mu);
+        /** @type {number} */
+        const ri = rImp(mu);
+        /** @param {number} v @returns {string} */
+        const fmt = function (v) { return (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(2); };
+        statExact.textContent = "Exact: " + fmt(re);
+        statEuler.textContent = "Euler: " + fmt(ru) + (Math.abs(ru) > 1.0 ? " 炸" : " 稳");
+        statEuler.style.color = pal.euler;
+        statRk4.textContent = "RK4: " + fmt(rk) + (Math.abs(rk) > 1.0 ? " 炸" : " 稳");
+        statRk4.style.color = pal.rk4;
+        statImp.textContent = "Implicit: " + fmt(ri) + " 稳";
+        statImp.style.color = pal.imp;
+      }
+
+      /** @param {number} val */
+      function setMu(val) {
+        mu = val;
+        muSlider.value = val.toFixed(2);
+        muValEl.textContent = val.toFixed(2);
+        render();
+      }
+
+      muSlider.addEventListener("input", function () { setMu(parseFloat(muSlider.value)); });
+      btnSafe.addEventListener("click", function () { setMu(1.00); });
+      btnEuler.addEventListener("click", function () { setMu(2.20); });
+      btnRk4.addEventListener("click", function () { setMu(2.90); });
+
+      /** @type {MediaQueryList} */
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      if (typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", render);
+      }
+      window.addEventListener("resize", render);
+
+      render();
+    })();
+  </script>
+</body>
+</html>
